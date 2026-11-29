@@ -30,8 +30,12 @@ export interface ProjectWithStats {
   projectName: string;
   isActive: boolean;
   scanIntervalMinutes: number;
+  scanIntervalSeconds: number;
   notifyOnInitialScan: boolean;
   lastCheckedAt: Date | null;
+  lastScanStartedAt: Date | null;
+  effectiveIntervalSec: number | null;
+  consecutiveCleanScans: number;
   questCount: number;
   lastScanAt: Date | null;
 }

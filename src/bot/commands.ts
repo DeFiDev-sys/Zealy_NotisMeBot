@@ -32,6 +32,7 @@ export function registerCommands(bot: Telegraf<Context>) {
   bot.command("resume", handleResume);
   bot.command("remove", handleRemove);
   bot.command("scheduler", handleScheduler);
+  bot.command("interval", handleInterval);
 
   bot.action(/confirm_delete:.*/, handleConfirmDelete);
   bot.action("cancel_delete", handleCancelDelete);
@@ -72,7 +73,8 @@ async function handleHelp(ctx: Context) {
       "/projects - List all tracked projects\n" +
       "/pause <slug> - Pause monitoring\n" +
       "/resume <slug> - Resume monitoring\n" +
-      "/remove <slug> - Remove a project\n\n" +
+      "/remove <slug> - Remove a project\n" +
+      "/interval <slug> <seconds> - Set scan interval (30-3600s)\n\n" +
       "<b>Scanning:</b>\n" +
       "/scan - Scan all active projects (respects interval)\n" +
       "/scan <slug> - Scan specific project\n" +
@@ -144,11 +146,16 @@ async function handleProjects(ctx: Context) {
     const lastScanText = project.lastScanAt
       ? formatRelativeTime(project.lastScanAt)
       : "Never";
+    const intervalSec = project.scanIntervalSeconds || 300;
 
     message += `${statusEmoji} <b>${project.projectName}</b>\n`;
     message += `Status: ${statusText}\n`;
     message += `Quests: ${project.questCount}\n`;
-    message += `Last Scan: ${lastScanText}\n\n`;
+    message += `Interval: ${intervalSec}s`;
+    if (project.effectiveIntervalSec && project.effectiveIntervalSec !== project.scanIntervalSeconds) {
+      message += ` (effective: ${project.effectiveIntervalSec}s)`;
+    }
+    message += `\nLast Scan: ${lastScanText}\n\n`;
   }
 
   await ctx.reply(message, { parse_mode: "HTML" });
@@ -483,11 +490,11 @@ async function handleScheduler(ctx: Context) {
 
   const projects = await projectService.findAll();
   const now = new Date();
-  const intervalMs = env.DEFAULT_SCAN_INTERVAL * 60 * 1000;
 
   let message = `⏰ <b>Scheduler Status</b>\n\n`;
   message += `🟢 Running: Yes\n`;
-  message += `⏱ Check Interval: ${env.DEFAULT_SCAN_INTERVAL} minutes\n\n`;
+  message += `⏱ Tick Interval: ${env.SCHEDULER_TICK_MS}ms\n`;
+  message += `⚡ Max Concurrent Scans: ${env.MAX_CONCURRENT_SCANS}\n\n`;
   message += `<b>Next Scheduled Scans:</b>\n`;
 
   for (const project of projects) {
@@ -495,22 +502,68 @@ async function handleScheduler(ctx: Context) {
       message += `\n🔴 ${project.projectName} - Paused`;
       continue;
     }
-    const lastChecked = project.lastCheckedAt ? new Date(project.lastCheckedAt) : null;
-    if (!lastChecked) {
+    const lastScanStarted = project.lastScanStartedAt ? new Date(project.lastScanStartedAt) : null;
+    const effectiveInterval = project.effectiveIntervalSec ?? project.scanIntervalSeconds;
+    if (!lastScanStarted) {
       message += `\n🟡 ${project.projectName} - Never scanned (due now)`;
       continue;
     }
-    const timeSinceLastCheck = now.getTime() - lastChecked.getTime();
-    const timeUntilNext = intervalMs - timeSinceLastCheck;
+    const timeSinceLastScan = now.getTime() - lastScanStarted.getTime();
+    const intervalMs = effectiveInterval * 1000;
+    const timeUntilNext = intervalMs - timeSinceLastScan;
     const status = timeUntilNext <= 0 ? "🔴 Overdue" : "🟢 OK";
-    const minutesUntil = Math.ceil(timeUntilNext / 60000);
-    message += `\n${status} ${project.projectName} - Last: ${formatRelativeTime(lastChecked)}`;
+    const secondsUntil = Math.ceil(timeUntilNext / 1000);
+    message += `\n${status} ${project.projectName} - Last: ${formatRelativeTime(lastScanStarted)}`;
     if (timeUntilNext > 0) {
-      message += ` (~${minutesUntil}min until next)`;
+      message += ` (~${secondsUntil}s until next)`;
+    }
+    if (project.effectiveIntervalSec && project.effectiveIntervalSec !== project.scanIntervalSeconds) {
+      message += ` [effective: ${Math.round(project.effectiveIntervalSec/60)}m]`;
     }
   }
 
   await ctx.reply(message, { parse_mode: "HTML" });
+}
+
+async function handleInterval(ctx: Context) {
+  const chatId = String(ctx.chat?.id);
+
+  if (!isOwner(chatId)) {
+    await ctx.reply("⛔ Unauthorized.");
+    return;
+  }
+
+  const args = getCommandArgs(ctx);
+  if (args.length < 2) {
+    await ctx.reply("❌ Usage: /interval <slug> <seconds>\nMin: 30s, Max: 3600s (1 hour)");
+    return;
+  }
+
+  const slug = args[0];
+  const seconds = parseInt(args[1], 10);
+
+  if (isNaN(seconds) || seconds < 30 || seconds > 3600) {
+    await ctx.reply("❌ Interval must be between 30 and 3600 seconds.");
+    return;
+  }
+
+  const project = await projectService.findBySlug(slug);
+  if (!project) {
+    await ctx.reply(`❌ Project "${slug}" not found.`);
+    return;
+  }
+
+  try {
+    await projectService.update(project.id, { scanIntervalSeconds: seconds });
+    await ctx.reply(
+      `✅ <b>Interval Updated</b>\n\n` +
+        `🏗 ${project.projectName}\n` +
+        `⏱ New interval: ${seconds} seconds (${Math.round(seconds/60)} minutes)`,
+      { parse_mode: "HTML" }
+    );
+  } catch (error) {
+    await ctx.reply(`❌ Failed to update interval: ${error instanceof Error ? error.message : "Unknown error"}`);
+  }
 }
 
 function formatRelativeTime(date: Date): string {

@@ -7,7 +7,7 @@ const logger = createLogger("project-service");
 
 export interface CreateProjectInput {
   url: string;
-  scanIntervalMinutes?: number;
+  scanIntervalSeconds?: number;
   notifyOnInitialScan?: boolean;
 }
 
@@ -20,6 +20,10 @@ export interface ProjectService {
   toggleActive(id: string, isActive: boolean): Promise<ProjectWithStats>;
   delete(id: string): Promise<void>;
   updateLastChecked(id: string): Promise<void>;
+  updateLastScanStarted(id: string, date: Date): Promise<void>;
+  setEffectiveInterval(id: string, seconds: number | null): Promise<void>;
+  incrementCleanScans(id: string): Promise<void>;
+  resetCleanScans(id: string): Promise<void>;
 }
 
 async function enrichWithStats(project: {
@@ -29,8 +33,12 @@ async function enrichWithStats(project: {
   projectName: string;
   isActive: boolean;
   scanIntervalMinutes: number;
+  scanIntervalSeconds: number;
   notifyOnInitialScan: boolean;
   lastCheckedAt: Date | null;
+  lastScanStartedAt: Date | null;
+  effectiveIntervalSec: number | null;
+  consecutiveCleanScans: number;
   createdAt: Date;
   updatedAt: Date;
 }): Promise<ProjectWithStats> {
@@ -70,12 +78,14 @@ export const projectService: ProjectService = {
       throw new Error(`Project ${parsed.projectName} already exists`);
     }
 
+    const intervalSec = input.scanIntervalSeconds ?? 300;
     const project = await prisma.project.create({
       data: {
         url: parsed.url,
         projectSlug: parsed.projectSlug,
         projectName: parsed.projectName,
-        scanIntervalMinutes: input.scanIntervalMinutes ?? 2,
+        scanIntervalMinutes: Math.round(intervalSec / 60),
+        scanIntervalSeconds: intervalSec,
         notifyOnInitialScan: input.notifyOnInitialScan ?? false,
       },
     });
@@ -119,6 +129,11 @@ export const projectService: ProjectService = {
       };
     }
 
+    if (data.scanIntervalSeconds) {
+      updateData.scanIntervalSeconds = data.scanIntervalSeconds;
+      updateData.scanIntervalMinutes = Math.round(data.scanIntervalSeconds / 60);
+    }
+
     const project = await prisma.project.update({
       where: { id },
       data: updateData,
@@ -147,6 +162,34 @@ export const projectService: ProjectService = {
     await prisma.project.update({
       where: { id },
       data: { lastCheckedAt: new Date() },
+    });
+  },
+
+  async updateLastScanStarted(id: string, date: Date) {
+    await prisma.project.update({
+      where: { id },
+      data: { lastScanStartedAt: date },
+    });
+  },
+
+  async setEffectiveInterval(id: string, seconds: number | null) {
+    await prisma.project.update({
+      where: { id },
+      data: { effectiveIntervalSec: seconds },
+    });
+  },
+
+  async incrementCleanScans(id: string) {
+    await prisma.project.update({
+      where: { id },
+      data: { consecutiveCleanScans: { increment: 1 } },
+    });
+  },
+
+  async resetCleanScans(id: string) {
+    await prisma.project.update({
+      where: { id },
+      data: { consecutiveCleanScans: 0 },
     });
   },
 };

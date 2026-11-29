@@ -18,16 +18,20 @@ model TelegramOwner {
 }
 
 model Project {
-  id                   String   @id @default(cuid())
-  url                  String   @unique
-  projectSlug          String   @unique
-  projectName          String
-  isActive             Boolean  @default(true)
-  scanIntervalMinutes  Int      @default(5)
-  notifyOnInitialScan  Boolean  @default(false)
-  lastCheckedAt        DateTime?
-  createdAt            DateTime @default(now())
-  updatedAt            DateTime @updatedAt
+  id                    String   @id @default(cuid())
+  url                   String   @unique
+  projectSlug           String   @unique
+  projectName           String
+  isActive              Boolean  @default(true)
+  scanIntervalMinutes   Int      @default(5)
+  scanIntervalSeconds   Int      @default(300)
+  notifyOnInitialScan   Boolean  @default(false)
+  lastCheckedAt         DateTime?
+  lastScanStartedAt     DateTime?
+  effectiveIntervalSec  Int?
+  consecutiveCleanScans Int      @default(0)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
 
   quests      Quest[]
   scan        Scan?

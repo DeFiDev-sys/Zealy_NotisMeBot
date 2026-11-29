@@ -6,6 +6,7 @@ import { createLogger } from "../utils/logger";
 import { env } from "../config/env";
 import * as fs from "fs";
 import * as path from "path";
+import { defaultNavigationGate } from "../utils/navigation-gate";
 
 const logger = createLogger("zealy-scraper");
 
@@ -13,7 +14,7 @@ const logger = createLogger("zealy-scraper");
 let sharedBrowser: Browser | null = null;
 let browserClosing = false;
 
-async function getSharedBrowser(): Promise<Browser> {
+export async function getSharedBrowser(): Promise<Browser> {
   if (sharedBrowser && sharedBrowser.isConnected()) {
     return sharedBrowser;
   }
@@ -49,27 +50,13 @@ async function getSharedBrowser(): Promise<Browser> {
   return sharedBrowser;
 }
 
-async function closeSharedBrowser(): Promise<void> {
+export async function closeSharedBrowser(): Promise<void> {
   browserClosing = true;
   if (sharedBrowser) {
     await sharedBrowser.close();
     sharedBrowser = null;
     logger.info("Shared Chromium instance closed");
   }
-}
-
-// Setup signal handlers for graceful shutdown
-if (typeof process !== "undefined") {
-  process.on("SIGINT", async () => {
-    logger.info("Received SIGINT, closing browser...");
-    await closeSharedBrowser();
-    process.exit(0);
-  });
-  process.on("SIGTERM", async () => {
-    logger.info("Received SIGTERM, closing browser...");
-    await closeSharedBrowser();
-    process.exit(0);
-  });
 }
 
 // Resolve Playwright executable path from env (for custom install locations)
@@ -324,116 +311,178 @@ export class ZealyQuestScraper {
     url: string,
     projectSlug: string,
     projectName: string,
-    previousQuestCount: number = 0
+    previousQuestCount: number = 0,
+    projectId?: string,
+    deadline?: number
   ): Promise<ScanResult> {
     await this.initialize();
     const startTime = Date.now();
+    const effectiveDeadline = deadline ?? (startTime + 120_000); // 120s hard deadline
+    const maxRetries = env.SCRAPER_RETRIES ?? 3;
 
     if (!this.context) {
       throw new Error("Browser context not initialized");
     }
 
-    const page = await this.context.newPage();
-    const quests: NormalizedQuest[] = [];
+    let lastError: Error | null = null;
 
-    try {
-      logger.info({ url, projectSlug }, "Starting scan");
-      const pageLoadStart = Date.now();
-
-      await page.goto(url, {
-        waitUntil: "domcontentloaded",
-        timeout: env.SCRAPER_TIMEOUT,
-      });
-      const pageLoadDuration = Date.now() - pageLoadStart;
-      logger.debug({ url, projectSlug, pageLoadDuration }, "Page loaded");
-
-      // Wait for quest content using selector (replaces networkidle)
-      let networkIdleStart = Date.now();
-      try {
-        await this.waitForQuestContent(page);
-        const networkIdleDuration = Date.now() - networkIdleStart;
-        logger.debug({ url, projectSlug, networkIdleDuration }, "Quest content ready (selector wait)");
-      } catch {
-        const networkIdleDuration = Date.now() - networkIdleStart;
-        logger.warn({ url, projectSlug, networkIdleDuration }, "Selector wait timeout, continuing anyway");
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      // Check effectiveDeadline before each attempt
+      if (Date.now() >= effectiveDeadline) {
+        logger.warn({ projectSlug, attempt }, "120s effectiveDeadline reached, stopping retries");
+        break;
       }
 
-      // Scroll to load more
-      const scrollStart = Date.now();
-      await this.scrollToLoadMore(page);
-      const scrollDuration = Date.now() - scrollStart;
-      logger.debug({ url, projectSlug, scrollDuration }, "Scroll to load more completed");
+      const page = await this.context.newPage();
+      const quests: NormalizedQuest[] = [];
 
-      // Extract anchors using multiple strategies
-      let anchorData: AnchorData[] = [];
-
-      // Strategy 1: Direct anchor extraction
-      const strategy1Start = Date.now();
       try {
-        const result = await page.evaluate(EXTRACT_ANCHORS_SCRIPT);
-        anchorData = (result as AnchorData[]) ?? [];
-        logger.debug({ strategy: "direct-anchor", count: anchorData.length, duration: Date.now() - strategy1Start }, "Direct anchor extraction completed");
-      } catch (evalError) {
-        const msg = evalError instanceof Error ? evalError.message : String(evalError);
-        logger.warn({ error: msg, projectSlug }, "Strategy 1 failed: direct anchor extraction");
-      }
+        logger.info({ url, projectSlug, attempt: attempt + 1 }, "Starting scan");
 
-      // Strategy 2: Quest card extraction (if strategy 1 found nothing)
-      if (anchorData.length === 0) {
-        const strategy2Start = Date.now();
+        // Global navigation gate: max one page.goto to zealy.io every 800ms + jitter
+        await defaultNavigationGate.waitForTurn();
+
+        const pageLoadStart = Date.now();
+
+        await page.goto(url, {
+          waitUntil: "domcontentloaded",
+          timeout: env.SCRAPER_TIMEOUT,
+        });
+        const pageLoadDuration = Date.now() - pageLoadStart;
+        logger.debug({ url, projectSlug, pageLoadDuration }, "Page loaded");
+
+        // Wait for quest content using selector (replaces networkidle)
+        let networkIdleStart = Date.now();
         try {
-          const result = await page.evaluate(EXTRACT_QUEST_CARDS_SCRIPT);
+          await this.waitForQuestContent(page);
+          const networkIdleDuration = Date.now() - networkIdleStart;
+          logger.debug({ url, projectSlug, networkIdleDuration }, "Quest content ready (selector wait)");
+        } catch {
+          const networkIdleDuration = Date.now() - networkIdleStart;
+          logger.warn({ url, projectSlug, networkIdleDuration }, "Selector wait timeout, continuing anyway");
+        }
+
+        // Scroll to load more
+        const scrollStart = Date.now();
+        await this.scrollToLoadMore(page, projectId);
+        const scrollDuration = Date.now() - scrollStart;
+        logger.debug({ url, projectSlug, scrollDuration }, "Scroll to load more completed");
+
+        // Extract anchors using multiple strategies
+        let anchorData: AnchorData[] = [];
+
+        // Strategy 1: Direct anchor extraction
+        const strategy1Start = Date.now();
+        try {
+          const result = await page.evaluate(EXTRACT_ANCHORS_SCRIPT);
           anchorData = (result as AnchorData[]) ?? [];
-          logger.debug({ strategy: "quest-cards", count: anchorData.length, duration: Date.now() - strategy2Start }, "Quest card extraction completed");
+          logger.debug({ strategy: "direct-anchor", count: anchorData.length, duration: Date.now() - strategy1Start }, "Direct anchor extraction completed");
         } catch (evalError) {
           const msg = evalError instanceof Error ? evalError.message : String(evalError);
-          logger.warn({ error: msg, projectSlug }, "Strategy 2 failed: quest card extraction");
+          logger.warn({ error: msg, projectSlug }, "Strategy 1 failed: direct anchor extraction");
         }
-      }
 
-      logger.info({ count: anchorData.length, projectSlug }, "Found quest anchors after all strategies");
-
-      if (anchorData.length === 0) {
-        logger.warn({ projectSlug, url }, "No quest anchors found - page may have changed structure or blocked");
-        const title = await page.title().catch(() => "unknown");
-        logger.debug({ title, projectSlug }, "Page title");
-
-        // Dump some page content for debugging
-        const bodyText = await page.locator('body').textContent().catch(() => "");
-        logger.debug({ bodyText: bodyText?.substring(0, 1000), projectSlug }, "Page body preview");
-      }
-
-      for (const data of anchorData) {
-        try {
-          const quest = this.buildQuestFromData(data, projectSlug, projectName);
-          if (quest) {
-            quests.push(quest);
+        // Strategy 2: Quest card extraction (if strategy 1 found nothing)
+        if (anchorData.length === 0) {
+          const strategy2Start = Date.now();
+          try {
+            const result = await page.evaluate(EXTRACT_QUEST_CARDS_SCRIPT);
+            anchorData = (result as AnchorData[]) ?? [];
+            logger.debug({ strategy: "quest-cards", count: anchorData.length, duration: Date.now() - strategy2Start }, "Quest card extraction completed");
+          } catch (evalError) {
+            const msg = evalError instanceof Error ? evalError.message : String(evalError);
+            logger.warn({ error: msg, projectSlug }, "Strategy 2 failed: quest card extraction");
           }
-        } catch (error) {
-          logger.warn({ error }, "Failed to extract quest from anchor");
         }
-      }
 
-      const result = this.evaluateScanResult(quests, previousQuestCount);
-      logger.info({ projectSlug, ...result, duration: Date.now() - startTime }, "Scan completed");
-      return result;
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      const errorStack = error instanceof Error ? error.stack : undefined;
-      logger.error({ error: errorMessage, stack: errorStack, projectSlug }, "Scan failed");
-      return {
-        quests: [],
-        newQuests: [],
-        questsFound: 0,
-        newQuestsFound: 0,
-        status: "failed",
-        errorMessage,
-      };
-    } finally {
-      if (!page.isClosed()) {
-        await page.close();
+        logger.info({ count: anchorData.length, projectSlug }, "Found quest anchors after all strategies");
+
+        if (anchorData.length === 0) {
+          logger.warn({ projectSlug, url }, "No quest anchors found - page may have changed structure or blocked");
+          const title = await page.title().catch(() => "unknown");
+          logger.debug({ title, projectSlug }, "Page title");
+
+          // Dump some page content for debugging
+          const bodyText = await page.locator('body').textContent().catch(() => "");
+          logger.debug({ bodyText: bodyText?.substring(0, 1000), projectSlug }, "Page body preview");
+        }
+
+        for (const data of anchorData) {
+          try {
+            const quest = this.buildQuestFromData(data, projectSlug, projectName);
+            if (quest) {
+              quests.push(quest);
+            }
+          } catch (error) {
+            logger.warn({ error }, "Failed to extract quest from anchor");
+          }
+        }
+
+        const result = this.evaluateScanResult(quests, previousQuestCount);
+
+        // If result is suspicious, don't retry
+        if (result.status === "suspicious") {
+          logger.info({ projectSlug, ...result, duration: Date.now() - startTime }, "Scan completed (suspicious, no retry)");
+          return result;
+        }
+
+        logger.info({ projectSlug, ...result, duration: Date.now() - startTime }, "Scan completed");
+        return result;
+      } catch (error) {
+        lastError = error instanceof Error ? error : new Error(String(error));
+
+        // Check if error is transient (retryable)
+        const errorMsg = lastError.message;
+        const isTransient =
+          errorMsg.includes("Timeout") ||
+          errorMsg.includes("net::ERR_") ||
+          errorMsg.includes("has been closed") ||
+          errorMsg.includes("Target crashed") ||
+          errorMsg.includes("Navigation timeout") ||
+          errorMsg.includes("Protocol error") ||
+          errorMsg.includes("Session closed");
+
+        await page.close().catch(() => {});
+
+        if (!isTransient || attempt >= maxRetries) {
+          // Non-transient error or max retries reached
+          logger.error({ error: lastError.message, attempt: attempt + 1, maxRetries, isTransient }, "Scan failed, not retrying");
+          break;
+        }
+
+        // Exponential backoff with jitter: base 1000ms * 2^attempt + random 0-1000ms
+        const baseDelay = 1000 * Math.pow(2, attempt);
+        const jitter = Math.random() * 1000;
+        const delay = baseDelay + jitter;
+
+        logger.warn({ error: lastError.message, attempt: attempt + 1, maxRetries, delay: Math.round(delay) }, "Transient error, retrying...");
+        await new Promise(resolve => setTimeout(resolve, delay));
+
+        // Check effectiveDeadline after wait
+        if (Date.now() >= effectiveDeadline) {
+          logger.warn({ projectSlug }, "120s effectiveDeadline reached after wait, stopping retries");
+          break;
+        }
+
+        continue;
+      } finally {
+        if (!page.isClosed()) {
+          await page.close().catch(() => {});
+        }
       }
     }
+
+    // All retries exhausted or non-transient error
+    const errorMessage = lastError?.message ?? "Unknown error after retries";
+      logger.error({ error: errorMessage, projectSlug }, "Scan failed after retries exhausted");
+    return {
+      quests: [],
+      newQuests: [],
+      questsFound: 0,
+      newQuestsFound: 0,
+      status: "failed",
+      errorMessage,
+    };
   }
 
   private async waitForQuestContent(page: Page): Promise<void> {
@@ -444,7 +493,6 @@ export class ZealyQuestScraper {
       });
       if (hasAnchors) {
         logger.debug("Questboard anchors already present");
-        await page.waitForTimeout(1000);
         return;
       }
     } catch {
@@ -459,7 +507,6 @@ export class ZealyQuestScraper {
       });
 
       logger.debug("Found questboard anchors via waitForSelector");
-      await page.waitForTimeout(1500);
       return;
     } catch (err) {
       logger.warn({ error: err instanceof Error ? err.message : String(err) },
@@ -472,14 +519,13 @@ export class ZealyQuestScraper {
     await page.waitForTimeout(3000);
   }
 
-  private async scrollToLoadMore(page: Page): Promise<void> {
+  private async scrollToLoadMore(page: Page, projectId?: string): Promise<void> {
     logger.debug("Starting scroll to load more content");
 
     let previousAnchorCount = 0;
     let noGrowthCount = 0;
     let totalScrollTime = 0;
     const maxScrollTime = env.SCRAPER_MAX_SCROLL_MS ?? 15000;
-    const waitPerScroll = 400; // ~400ms waits
 
     while (totalScrollTime < maxScrollTime) {
       // Check if page is closed
@@ -494,8 +540,8 @@ export class ZealyQuestScraper {
 
       if (currentAnchorCount === previousAnchorCount) {
         noGrowthCount++;
-        if (noGrowthCount >= 2) {
-          logger.debug({ anchorCount: currentAnchorCount }, "No anchor growth for 2 consecutive checks, stopping scroll");
+        if (noGrowthCount >= 3) {
+          logger.debug({ anchorCount: currentAnchorCount }, "No anchor growth for 3 consecutive steps, stopping scroll");
           break;
         }
       } else {
@@ -504,9 +550,57 @@ export class ZealyQuestScraper {
         logger.debug({ anchorCount: currentAnchorCount }, "Anchor count grew");
       }
 
+      // Scroll to bottom
       await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-      await page.waitForTimeout(waitPerScroll);
-      totalScrollTime += waitPerScroll;
+
+      // Wait for anchor count to increase OR 1500ms timeout (whichever comes first)
+      const stepStart = Date.now();
+      const stepTimeout = 1500;
+      try {
+        await page.waitForFunction(
+          (prevCount) => {
+            return document.querySelectorAll('a[href*="/questboard/"]').length > prevCount;
+          },
+          previousAnchorCount,
+          { timeout: stepTimeout }
+        );
+        logger.debug("Anchor count increased after scroll");
+      } catch {
+        // Timeout waiting for growth - continue loop, noGrowthCount will be incremented on next iteration
+        logger.debug({ waitedMs: Date.now() - stepStart }, "No anchor growth within step timeout");
+      }
+
+      totalScrollTime += Date.now() - stepStart;
+    }
+
+    // Completeness check: compare final anchor count with stored quest count
+    if (projectId) {
+      try {
+        const { prisma } = await import("../database/prisma.js");
+        const storedQuestCount = await prisma.quest.count({ where: { projectId } });
+        if (storedQuestCount > 0 && previousAnchorCount < storedQuestCount) {
+          logger.warn({ projectId, anchorCount: previousAnchorCount, storedQuestCount },
+            "Final anchor count lower than stored quests, doing extra scroll pass");
+
+          // One extra scroll pass
+          await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+          await page.waitForTimeout(1500);
+
+          const finalAnchorCount = await page.evaluate(() => {
+            return document.querySelectorAll('a[href*="/questboard/"]').length;
+          });
+
+          if (finalAnchorCount < storedQuestCount) {
+            logger.warn({ projectId, anchorCount: finalAnchorCount, storedQuestCount },
+              "Still missing quests after extra scroll pass");
+          } else {
+            logger.info({ projectId, anchorCount: finalAnchorCount, storedQuestCount },
+              "Extra scroll pass recovered missing quests");
+          }
+        }
+      } catch (error) {
+        logger.debug({ error }, "Could not perform completeness check");
+      }
     }
 
     logger.debug({ anchorCount: previousAnchorCount, totalScrollTime }, "Finished scrolling");

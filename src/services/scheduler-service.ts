@@ -5,18 +5,18 @@ import { questService } from "./quest-service";
 import { prisma } from "../database/prisma";
 import { createLogger } from "../utils/logger";
 import { env } from "../config/env";
-import { ConcurrencyLimiter } from "../utils/concurrency-limiter";
+import { createScanSemaphore } from "../utils/semaphore";
+import { defaultNavigationGate } from "../utils/navigation-gate";
 
 const logger = createLogger("scheduler-service");
 
 let schedulerInterval: NodeJS.Timeout | null = null;
-let isRunning = false;
 
-// Tick every 15 seconds; per-project interval is enforced by due check
-const TICK_MS = 15_000;
+// Tick every 5 seconds for responsive scheduling
+const TICK_MS = env.SCHEDULER_TICK_MS ?? 5000;
 
-// Concurrency limiter for parallel scans (serializes Zealy network calls via shared browser)
-const scanConcurrencyLimiter = new ConcurrencyLimiter(env.MAX_CONCURRENT_SCANS);
+// Semaphore for max concurrent scans (clamped to 3)
+const scanSemaphore = createScanSemaphore(env.MAX_CONCURRENT_SCANS);
 
 export interface SchedulerService {
   start(): void;
@@ -34,6 +34,23 @@ interface ScanResultSummary {
   error?: string;
 }
 
+/** Check if project is due for scan using start-to-start scheduling with jitter */
+function isDue(project: {
+  lastScanStartedAt: Date | null;
+  scanIntervalSeconds: number;
+  effectiveIntervalSec: number | null;
+}): boolean {
+  if (!project.lastScanStartedAt) return true;
+
+  const effectiveInterval = project.effectiveIntervalSec ?? project.scanIntervalSeconds;
+  const intervalMs = effectiveInterval * 1000;
+  // Add ±10% jitter to prevent thundering herd
+  const jitterFactor = 0.9 + Math.random() * 0.2; // 0.9 to 1.1
+  const jitteredIntervalMs = intervalMs * jitterFactor;
+
+  return Date.now() - new Date(project.lastScanStartedAt).getTime() >= jitteredIntervalMs;
+}
+
 async function processProject(project: {
   id: string;
   projectName: string;
@@ -46,20 +63,13 @@ async function processProject(project: {
     return { projectId: project.id, projectName: project.projectName, projectSlug: project.projectSlug, scanned: false, questsFound: 0, newQuests: 0, error: "Already scanning" };
   }
 
-  const timeoutMs = 120000;
-  let timeoutHandle: NodeJS.Timeout | undefined;
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timeoutHandle = setTimeout(() => reject(new Error("Scan timeout after 2 minutes")), timeoutMs);
-  });
-
   try {
-    const result = await Promise.race([scanService.scanProject(project.id), timeoutPromise]);
+    const result = await scanService.scanProject(project.id);
 
     const isInitialScan = project.questCount === 0;
     const shouldNotify = !isInitialScan || project.notifyOnInitialScan;
 
     // Filter: only notify about quests discovered at least 0.2s ago
-    // This ensures tasks are "settled" in the system before notification
     const minDiscoveryAgeMs = 200;
     const now = new Date();
     const recentlyDiscovered = result.newQuests.filter(
@@ -82,7 +92,6 @@ async function processProject(project: {
             await questService.markNotificationSent(quest.questId);
           }
 
-          // Log that some quests were too recent and were skipped
           if (skippedCount > 0) {
             await notificationService.logNotification(
               project.id,
@@ -97,7 +106,6 @@ async function processProject(project: {
             );
           }
         } else {
-          // Initial scan with notifyOnInitialScan = false: mark as sent but don't notify
           for (const quest of recentlyDiscovered) {
             await questService.markNotificationSent(quest.questId);
           }
@@ -126,8 +134,6 @@ async function processProject(project: {
     }
 
     return { projectId: project.id, projectName: project.projectName, projectSlug: project.projectSlug, scanned: true, questsFound: 0, newQuests: 0, error: errorMessage };
-  } finally {
-    clearTimeout(timeoutHandle);
   }
 }
 
@@ -138,15 +144,12 @@ async function sendCycleSummary(results: ScanResultSummary[]) {
   const scannedProjects = results.filter(r => r.scanned);
 
   if (scannedProjects.length === 0) {
-    return; // No projects scanned, no summary needed
+    return;
   }
 
   const totalNew = scannedProjects.reduce((sum, r) => sum + r.newQuests, 0);
-  //const totalQuests = scannedProjects.reduce((sum, r) => sum + r.questsFound, 0);
-  // Only count real errors: scanned projects with an error (exclude "Already scanning", "Paused", "Not due")
   const hasErrors = scannedProjects.some(r => r.error);
 
-  // Stay quiet if nothing new and no errors
   if (totalNew === 0 && !hasErrors) {
     return;
   }
@@ -181,54 +184,30 @@ async function sendCycleSummary(results: ScanResultSummary[]) {
   }
 }
 
-function isDue(project: { lastCheckedAt: Date | null; scanIntervalMinutes: number }): boolean {
-  if (!project.lastCheckedAt) return true;
-  const intervalMs = project.scanIntervalMinutes * 60 * 1000;
-  return Date.now() - new Date(project.lastCheckedAt).getTime() >= intervalMs;
-}
-
-function buildProcessArgs(project: {
-  id: string;
-  projectName: string;
-  projectSlug: string;
-  notifyOnInitialScan: boolean;
-  questCount: number;
-}) {
-  return {
-    id: project.id,
-    projectName: project.projectName,
-    projectSlug: project.projectSlug,
-    notifyOnInitialScan: project.notifyOnInitialScan,
-    questCount: project.questCount,
-  };
-}
-
 async function runScheduledScans() {
-  if (isRunning) {
-    logger.debug("Scheduler already running, skipping cycle");
-    return;
-  }
-
-  isRunning = true;
+  // NO isRunning barrier - scans are managed by semaphore
   const cycleStart = Date.now();
   const results: ScanResultSummary[] = [];
 
   try {
     const projects = await projectService.findAll();
-    const now = new Date();
+    const now = Date.now();
 
-    const dueProjects = projects.filter(p => p.isActive && isDue(p));
-    const skippedProjects = projects.filter(p => !p.isActive || !isDue(p));
+    const activeProjects = projects.filter(p => p.isActive);
+    const dueProjects = activeProjects.filter(p => isDue(p));
+    const notDueProjects = activeProjects.filter(p => !isDue(p));
+    const pausedProjects = projects.filter(p => !p.isActive);
 
     logger.debug({
-      activeProjects: projects.filter(p => p.isActive).length,
+      activeProjects: activeProjects.length,
       dueProjects: dueProjects.length,
-      skippedProjects: skippedProjects.length,
+      notDueProjects: notDueProjects.length,
+      pausedProjects: pausedProjects.length,
       totalProjects: projects.length
-    }, "Scheduler cycle started");
+    }, "Scheduler tick");
 
-    // Add skipped projects to results with appropriate status
-    for (const project of skippedProjects) {
+    // Add not-due/paused projects to results
+    for (const project of notDueProjects) {
       results.push({
         projectId: project.id,
         projectName: project.projectName,
@@ -236,7 +215,18 @@ async function runScheduledScans() {
         scanned: false,
         questsFound: 0,
         newQuests: 0,
-        error: project.isActive ? "Not due" : "Paused"
+        error: "Not due"
+      });
+    }
+    for (const project of pausedProjects) {
+      results.push({
+        projectId: project.id,
+        projectName: project.projectName,
+        projectSlug: project.projectSlug,
+        scanned: false,
+        questsFound: 0,
+        newQuests: 0,
+        error: "Paused"
       });
     }
 
@@ -246,19 +236,18 @@ async function runScheduledScans() {
       return;
     }
 
-    // Stagger launches to avoid burst requests to Zealy
-    const staggerMs = Math.min(5000, Math.max(2000, 3000 / Math.max(1, dueProjects.length)));
-
-    const scanPromises = dueProjects.map(async (project, index) => {
-      // Stagger start: each project waits index * staggerMs before starting
-      if (index > 0) {
-        const delay = index * staggerMs + Math.floor(Math.random() * 2000); // add jitter
-        await new Promise(resolve => setTimeout(resolve, delay));
-      }
-
-      return scanConcurrencyLimiter.run(async () => {
-        logger.info({ projectId: project.id, projectName: project.projectName }, "Running scheduled scan");
-        return processProject(buildProcessArgs(project));
+    // Start scans immediately for all due projects via semaphore
+    // NO staggering - navigation gate handles politeness
+    const scanPromises = dueProjects.map((project) => {
+      return withSemaphore(scanSemaphore, async () => {
+        logger.info({ projectId: project.id, projectName: project.projectName }, "Starting scheduled scan");
+        return processProject({
+          id: project.id,
+          projectName: project.projectName,
+          projectSlug: project.projectSlug,
+          notifyOnInitialScan: project.notifyOnInitialScan,
+          questCount: project.questCount,
+        });
       });
     });
 
@@ -282,15 +271,22 @@ async function runScheduledScans() {
     }
 
     const duration = Date.now() - cycleStart;
-    logger.info({ duration, projectsScanned: results.filter(r => r.scanned).length }, "Scheduler cycle completed");
+    logger.info({ duration, projectsScanned: results.filter(r => r.scanned).length }, "Scheduler tick completed");
 
-    // Send summary notification (results are sorted by project name for consistency)
     const sortedResults = [...results].sort((a, b) => a.projectName.localeCompare(b.projectName));
     await sendCycleSummary(sortedResults);
   } catch (error) {
-    logger.error({ error }, "Scheduler cycle failed");
+    logger.error({ error }, "Scheduler tick failed");
+  }
+}
+
+/** Helper to run function with semaphore */
+async function withSemaphore<T>(semaphore: ReturnType<typeof createScanSemaphore>, fn: () => Promise<T>): Promise<T> {
+  const release = await semaphore.acquire();
+  try {
+    return await fn();
   } finally {
-    isRunning = false;
+    release();
   }
 }
 
@@ -301,10 +297,9 @@ export const schedulerService: SchedulerService = {
       return;
     }
 
-    logger.info(`Starting scheduler with ${TICK_MS / 1000}s tick interval (per-project scan interval enforced separately)`);
+    logger.info(`Starting scheduler with ${TICK_MS / 1000}s tick, max ${env.MAX_CONCURRENT_SCANS} concurrent scans`);
 
     runScheduledScans();
-
     schedulerInterval = setInterval(runScheduledScans, TICK_MS);
   },
 
@@ -321,12 +316,14 @@ export const schedulerService: SchedulerService = {
     if (!project) {
       throw new Error("Project not found");
     }
-    await processProject({
-      id: project.id,
-      projectName: project.projectName,
-      projectSlug: project.projectSlug,
-      notifyOnInitialScan: project.notifyOnInitialScan,
-      questCount: project.questCount,
+    return withSemaphore(scanSemaphore, async () => {
+      await processProject({
+        id: project.id,
+        projectName: project.projectName,
+        projectSlug: project.projectSlug,
+        notifyOnInitialScan: project.notifyOnInitialScan,
+        questCount: project.questCount,
+      });
     });
   },
 };
