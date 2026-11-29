@@ -111,6 +111,7 @@ export class ZealyQuestScraper {
   async initialize(): Promise<void> {
     if (this.browser) return;
 
+    const startTime = Date.now();
     const executablePath = getExecutablePath();
     const launchOptions: { headless: boolean; executablePath?: string } = {
       headless: env.SCRAPER_HEADLESS,
@@ -128,7 +129,8 @@ export class ZealyQuestScraper {
       viewport: { width: 1280, height: 720 },
     });
 
-    logger.info("Playwright browser initialized with anti-detection");
+    const duration = Date.now() - startTime;
+    logger.debug({ duration, executablePath }, "Playwright browser initialized with anti-detection");
   }
 
   async close(): Promise<void> {
@@ -258,6 +260,7 @@ export class ZealyQuestScraper {
     previousQuestCount: number = 0
   ): Promise<ScanResult> {
     await this.initialize();
+    const startTime = Date.now();
 
     if (!this.context) {
       throw new Error("Browser context not initialized");
@@ -268,32 +271,41 @@ export class ZealyQuestScraper {
 
     try {
       logger.info({ url, projectSlug }, "Starting scan");
+      const pageLoadStart = Date.now();
 
       await page.goto(url, {
         waitUntil: "domcontentloaded",
         timeout: env.SCRAPER_TIMEOUT,
       });
-      logger.debug({ url, projectSlug }, "Page loaded");
+      const pageLoadDuration = Date.now() - pageLoadStart;
+      logger.debug({ url, projectSlug, pageLoadDuration }, "Page loaded");
 
       // Wait for network to settle
+      let networkIdleStart = Date.now();
       try {
         await page.waitForLoadState("networkidle", { timeout: 20000 });
+        const networkIdleDuration = Date.now() - networkIdleStart;
+        logger.debug({ url, projectSlug, networkIdleDuration }, "Network idle reached");
       } catch {
-        logger.warn({ projectSlug }, "Network idle timeout, continuing anyway");
+        const networkIdleDuration = Date.now() - networkIdleStart;
+        logger.warn({ url, projectSlug, networkIdleDuration }, "Network idle timeout, continuing anyway");
       }
 
       // Scroll FIRST to trigger lazy loading (this is what quick-test does that works)
+      const scrollStart = Date.now();
       await this.scrollToLoadMore(page);
-
-      // No need to wait for quest content - we just scroll and extract like quick-test
+      const scrollDuration = Date.now() - scrollStart;
+      logger.debug({ url, projectSlug, scrollDuration }, "Scroll to load more completed");
 
       // Extract anchors using multiple strategies
       let anchorData: AnchorData[] = [];
 
       // Strategy 1: Direct anchor extraction
+      const strategy1Start = Date.now();
       try {
         const result = await page.evaluate(EXTRACT_ANCHORS_SCRIPT);
         anchorData = (result as AnchorData[]) ?? [];
+        logger.debug({ strategy: "direct-anchor", count: anchorData.length, duration: Date.now() - strategy1Start }, "Direct anchor extraction completed");
       } catch (evalError) {
         const msg = evalError instanceof Error ? evalError.message : String(evalError);
         logger.warn({ error: msg, projectSlug }, "Strategy 1 failed: direct anchor extraction");
@@ -301,9 +313,11 @@ export class ZealyQuestScraper {
 
       // Strategy 2: Quest card extraction (if strategy 1 found nothing)
       if (anchorData.length === 0) {
+        const strategy2Start = Date.now();
         try {
           const result = await page.evaluate(EXTRACT_QUEST_CARDS_SCRIPT);
           anchorData = (result as AnchorData[]) ?? [];
+          logger.debug({ strategy: "quest-cards", count: anchorData.length, duration: Date.now() - strategy2Start }, "Quest card extraction completed");
         } catch (evalError) {
           const msg = evalError instanceof Error ? evalError.message : String(evalError);
           logger.warn({ error: msg, projectSlug }, "Strategy 2 failed: quest card extraction");
@@ -334,7 +348,7 @@ export class ZealyQuestScraper {
       }
 
       const result = this.evaluateScanResult(quests, previousQuestCount);
-      logger.info({ projectSlug, ...result }, "Scan completed");
+      logger.info({ projectSlug, ...result, duration: Date.now() - startTime }, "Scan completed");
       return result;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);

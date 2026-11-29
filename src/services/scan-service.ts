@@ -77,6 +77,7 @@ export const scanService: ScanService = {
     const scraper = new ZealyQuestScraper();
 
     try {
+      const scanStart = Date.now();
       const result = await scraper.scanProject(
         project.url,
         project.projectSlug,
@@ -84,13 +85,19 @@ export const scanService: ScanService = {
         previousQuestCount
       );
 
+      const scanDuration = Date.now() - scanStart;
+      logger.info({ projectId, scanDuration }, "Scraper scan completed");
+
       await scraper.close();
 
       let newQuests: typeof result.quests = [];
       let newQuestsFound = 0;
 
       if (result.status === "completed") {
+        const dbDiffStart = Date.now();
         const newQuestObjects = await processQuests(result.quests, projectId);
+        const dbDiffDuration = Date.now() - dbDiffStart;
+        logger.debug({ projectId, dbDiffDuration }, "DB diff completed");
         newQuests = newQuestObjects;
         newQuestsFound = newQuestObjects.length;
       }
@@ -115,7 +122,7 @@ export const scanService: ScanService = {
       await projectService.updateLastChecked(projectId);
 
       logger.info(
-        { projectId, questsFound: result.questsFound, newQuestsFound },
+        { projectId, questsFound: result.questsFound, newQuestsFound, totalDuration: Date.now() - scanStart },
         "Scan completed"
       );
 
