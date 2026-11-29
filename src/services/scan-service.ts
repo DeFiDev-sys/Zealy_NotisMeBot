@@ -1,6 +1,6 @@
 import { prisma } from "../database/prisma";
 import { ScanResult } from "../types";
-import { ZealyQuestScraper } from "../scraper/zealy-scraper";
+import { createScraper, ZealyQuestScraper } from "../scraper/zealy-scraper";
 import { questService } from "./quest-service";
 import { projectService } from "./project-service";
 import { createLogger } from "../utils/logger";
@@ -74,7 +74,8 @@ export const scanService: ScanService = {
     });
 
     const previousQuestCount = await questService.countByProjectId(projectId);
-    const scraper = new ZealyQuestScraper();
+    // Use shared scraper (does not close the shared browser)
+    const scraper = await createScraper();
 
     try {
       const scanStart = Date.now();
@@ -88,6 +89,7 @@ export const scanService: ScanService = {
       const scanDuration = Date.now() - scanStart;
       logger.info({ projectId, scanDuration }, "Scraper scan completed");
 
+      // Note: scraper.close() only closes the context, not the shared browser
       await scraper.close();
 
       let newQuests: typeof result.quests = [];
@@ -128,7 +130,12 @@ export const scanService: ScanService = {
 
       return finalResult;
     } catch (error) {
-      await scraper.close();
+      // On error, still close the context but not the shared browser
+      try {
+        await scraper.close();
+      } catch {
+        // Ignore cleanup errors
+      }
 
       const errorMessage = error instanceof Error ? error.message : "Unknown error";
 

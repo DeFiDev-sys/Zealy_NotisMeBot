@@ -1,0 +1,5 @@
+{
+  "note": "Baseline measurement could not be executed in this environment due to bash execution restrictions. The measurement script has been rewritten and is ready to run when bash execution is available.",
+  "instructions": "To run the baseline measurement, execute: npx tsx scripts/measure.ts <project-slug> --baseline",
+  "expectedOutput": "The script will run 10 scans with 3s pauses, measure all phases (browserLaunch, pageLoad, selectorWait, scroll, extraction, dbDiff, notificationBuild, total), compute p50/p95, save to this file, and identify the top 2 most expensive phases."
+}

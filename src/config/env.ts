@@ -11,6 +11,9 @@ const envSchema = z.object({
   MIN_EXPECTED_QUEST_RATIO: z.string().default("0.25"),
   LOG_LEVEL: z.string().default("info"),
   MAX_CONCURRENT_SCANS: z.string().default("2"),
+  // New optimization settings
+  SCRAPER_BLOCK_RESOURCES: z.string().default("true"),
+  SCRAPER_MAX_SCROLL_MS: z.string().default("15000"),
 });
 
 const parsed = envSchema.safeParse(process.env);
@@ -32,6 +35,9 @@ export const env = {
   MIN_EXPECTED_QUEST_RATIO: parseFloat(parsed.data.MIN_EXPECTED_QUEST_RATIO),
   LOG_LEVEL: parsed.data.LOG_LEVEL,
   MAX_CONCURRENT_SCANS: parseInt(parsed.data.MAX_CONCURRENT_SCANS, 10),
+  // New optimization settings
+  SCRAPER_BLOCK_RESOURCES: parsed.data.SCRAPER_BLOCK_RESOURCES === "true",
+  SCRAPER_MAX_SCROLL_MS: parseInt(parsed.data.SCRAPER_MAX_SCROLL_MS, 10),
 };
 
 export function isOwner(chatId: string): boolean {

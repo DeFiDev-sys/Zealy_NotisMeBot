@@ -9,6 +9,69 @@ import * as path from "path";
 
 const logger = createLogger("zealy-scraper");
 
+// Shared browser instance (lazy singleton)
+let sharedBrowser: Browser | null = null;
+let browserClosing = false;
+
+async function getSharedBrowser(): Promise<Browser> {
+  if (sharedBrowser && sharedBrowser.isConnected()) {
+    return sharedBrowser;
+  }
+
+  const executablePath = getExecutablePath();
+  const launchOptions: { headless: boolean; executablePath?: string; args: string[] } = {
+    headless: env.SCRAPER_HEADLESS,
+    args: [
+      "--disable-dev-shm-usage",
+      "--no-sandbox",
+      "--disable-gpu",
+    ],
+  };
+  if (executablePath) {
+    launchOptions.executablePath = executablePath;
+    logger.info({ executablePath }, "Using custom Playwright executable path");
+  }
+
+  logger.info("Launching shared Chromium instance...");
+  const startTime = Date.now();
+  sharedBrowser = await chromium.launch(launchOptions);
+  const duration = Date.now() - startTime;
+  logger.debug({ duration }, "Shared Chromium instance launched");
+
+  // Handle disconnection
+  sharedBrowser.on("disconnected", () => {
+    if (!browserClosing) {
+      logger.warn("Browser disconnected, will relaunch on next scan");
+      sharedBrowser = null;
+    }
+  });
+
+  return sharedBrowser;
+}
+
+async function closeSharedBrowser(): Promise<void> {
+  browserClosing = true;
+  if (sharedBrowser) {
+    await sharedBrowser.close();
+    sharedBrowser = null;
+    logger.info("Shared Chromium instance closed");
+  }
+}
+
+// Setup signal handlers for graceful shutdown
+if (typeof process !== "undefined") {
+  process.on("SIGINT", async () => {
+    logger.info("Received SIGINT, closing browser...");
+    await closeSharedBrowser();
+    process.exit(0);
+  });
+  process.on("SIGTERM", async () => {
+    logger.info("Received SIGTERM, closing browser...");
+    await closeSharedBrowser();
+    process.exit(0);
+  });
+}
+
 // Resolve Playwright executable path from env (for custom install locations)
 function getExecutablePath(): string | undefined {
   const customPath = process.env.PLAYWRIGHT_BROWSERS_PATH;
@@ -105,44 +168,54 @@ const EXTRACT_QUEST_CARDS_SCRIPT = `
 `;
 
 export class ZealyQuestScraper {
-  private browser: Browser | null = null;
   private context: BrowserContext | null = null;
 
+  // Public getter for context (needed for measurement script)
+  getContext(): BrowserContext | null {
+    return this.context;
+  }
+
   async initialize(): Promise<void> {
-    if (this.browser) return;
+    if (this.context) return;
 
-    const startTime = Date.now();
-    const executablePath = getExecutablePath();
-    const launchOptions: { headless: boolean; executablePath?: string } = {
-      headless: env.SCRAPER_HEADLESS,
-    };
-    if (executablePath) {
-      launchOptions.executablePath = executablePath;
-      logger.info({ executablePath }, "Using custom Playwright executable path");
-    }
-
-    this.browser = await chromium.launch(launchOptions);
-
-    this.context = await this.browser.newContext({
+    const browser = await getSharedBrowser();
+    this.context = await browser.newContext({
       userAgent:
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
       viewport: { width: 1280, height: 720 },
     });
 
-    const duration = Date.now() - startTime;
-    logger.debug({ duration, executablePath }, "Playwright browser initialized with anti-detection");
+    // Block unnecessary resources to speed up loading
+    if (env.SCRAPER_BLOCK_RESOURCES !== false) {
+      await this.context.route("**/*", (route) => {
+        const request = route.request();
+        const resourceType = request.resourceType();
+        const url = request.url();
+
+        // Block images, media, fonts, and common analytics/tracker domains
+        if (
+          resourceType === "image" ||
+          resourceType === "media" ||
+          resourceType === "font" ||
+          /google-analytics\.com|googletagmanager\.com|facebook\.net|doubleclick\.net|analytics\.tiktok\.com|segment\.com|mixpanel\.com|amplitude\.com|hotjar\.com|fullstory\.com|sentry\.io|datadog\.com|newrelic\.com/.test(url)
+        ) {
+          route.abort();
+        } else {
+          route.continue();
+        }
+      });
+      logger.debug("Resource blocking enabled (images, media, fonts, analytics)");
+    }
+
+    logger.info("Browser context initialized with resource blocking");
   }
 
   async close(): Promise<void> {
     if (this.context) {
       await this.context.close();
       this.context = null;
+      logger.debug("Browser context closed");
     }
-    if (this.browser) {
-      await this.browser.close();
-      this.browser = null;
-    }
-    logger.info("Playwright browser closed");
   }
 
   /**
@@ -178,12 +251,6 @@ export class ZealyQuestScraper {
         waitUntil: "domcontentloaded",
         timeout: env.SCRAPER_TIMEOUT,
       });
-
-      try {
-        await page.waitForLoadState("networkidle", { timeout: 20000 });
-      } catch {
-        // continue
-      }
 
       await this.waitForQuestContent(page);
       await this.scrollToLoadMore(page);
@@ -280,18 +347,18 @@ export class ZealyQuestScraper {
       const pageLoadDuration = Date.now() - pageLoadStart;
       logger.debug({ url, projectSlug, pageLoadDuration }, "Page loaded");
 
-      // Wait for network to settle
+      // Wait for quest content using selector (replaces networkidle)
       let networkIdleStart = Date.now();
       try {
-        await page.waitForLoadState("networkidle", { timeout: 20000 });
+        await this.waitForQuestContent(page);
         const networkIdleDuration = Date.now() - networkIdleStart;
-        logger.debug({ url, projectSlug, networkIdleDuration }, "Network idle reached");
+        logger.debug({ url, projectSlug, networkIdleDuration }, "Quest content ready (selector wait)");
       } catch {
         const networkIdleDuration = Date.now() - networkIdleStart;
-        logger.warn({ url, projectSlug, networkIdleDuration }, "Network idle timeout, continuing anyway");
+        logger.warn({ url, projectSlug, networkIdleDuration }, "Selector wait timeout, continuing anyway");
       }
 
-      // Scroll FIRST to trigger lazy loading (this is what quick-test does that works)
+      // Scroll to load more
       const scrollStart = Date.now();
       await this.scrollToLoadMore(page);
       const scrollDuration = Date.now() - scrollStart;
@@ -363,7 +430,9 @@ export class ZealyQuestScraper {
         errorMessage,
       };
     } finally {
-      await page.close();
+      if (!page.isClosed()) {
+        await page.close();
+      }
     }
   }
 
@@ -382,78 +451,65 @@ export class ZealyQuestScraper {
       // Continue to wait
     }
 
-    // Wait for SPA hydration with reasonable timeout
+    // Wait for questboard anchors with 15s timeout (replaces 20s networkidle)
     try {
-      await page.waitForFunction(() => {
-        return document.querySelectorAll('a[href*="/questboard/"]').length > 0;
-      }, { timeout: 15000 });
+      await page.waitForSelector('a[href*="/questboard/"]', {
+        timeout: 15000,
+        state: "attached",
+      });
 
-      logger.debug("Found questboard anchors via waitForFunction");
+      logger.debug("Found questboard anchors via waitForSelector");
       await page.waitForTimeout(1500);
       return;
     } catch (err) {
       logger.warn({ error: err instanceof Error ? err.message : String(err) },
-        "Timed out waiting for questboard anchors via function");
+        "Timed out waiting for questboard anchors via selector");
     }
 
-    // Fallback to selector-based approach with shorter timeouts
-    const selectorsToTry = [
-      'a[href*="/questboard/"]',
-      'a[href*="/cw/"]',
-      '[class*="quest"]',
-      '[data-testid*="quest"]',
-      '[class*="card"] a[href*="/quest"]',
-    ];
-
-    for (const selector of selectorsToTry) {
-      try {
-        await page.waitForSelector(selector, {
-          timeout: 10000,
-          state: "attached",
-        });
-        logger.debug({ selector }, "Found quest content with selector");
-        await page.waitForTimeout(1500);
-        return;
-      } catch {
-        // Try next selector
-      }
-    }
-
+    // Fallback: wait a bit and try anyway
     logger.warn({ projectSlug: "" },
-      "Quest anchors not found with any selector, falling back to time-based wait");
+      "Quest anchors not found with selector, falling back to time-based wait");
     await page.waitForTimeout(3000);
   }
 
   private async scrollToLoadMore(page: Page): Promise<void> {
     logger.debug("Starting scroll to load more content");
 
-    let previousHeight = 0;
-    let scrollAttempts = 0;
-    const maxScrollAttempts = 10;
+    let previousAnchorCount = 0;
+    let noGrowthCount = 0;
+    let totalScrollTime = 0;
+    const maxScrollTime = env.SCRAPER_MAX_SCROLL_MS ?? 15000;
+    const waitPerScroll = 400; // ~400ms waits
 
-    while (scrollAttempts < maxScrollAttempts) {
-      const currentHeight = await page.evaluate(() => document.body.scrollHeight);
+    while (totalScrollTime < maxScrollTime) {
+      // Check if page is closed
+      if (page.isClosed()) {
+        logger.debug("Page closed, stopping scroll");
+        break;
+      }
 
-      if (currentHeight === previousHeight) {
-        // No new content loaded, try one more scroll
-        await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-        await page.waitForTimeout(2000);
+      const currentAnchorCount = await page.evaluate(() => {
+        return document.querySelectorAll('a[href*="/questboard/"]').length;
+      });
 
-        const newHeight = await page.evaluate(() => document.body.scrollHeight);
-        if (newHeight === currentHeight) {
-          break; // Truly no more content
+      if (currentAnchorCount === previousAnchorCount) {
+        noGrowthCount++;
+        if (noGrowthCount >= 2) {
+          logger.debug({ anchorCount: currentAnchorCount }, "No anchor growth for 2 consecutive checks, stopping scroll");
+          break;
         }
-        previousHeight = newHeight;
       } else {
-        previousHeight = currentHeight;
+        noGrowthCount = 0;
+        previousAnchorCount = currentAnchorCount;
+        logger.debug({ anchorCount: currentAnchorCount }, "Anchor count grew");
       }
 
       await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-      await page.waitForTimeout(1500);
-      scrollAttempts++;
+      await page.waitForTimeout(waitPerScroll);
+      totalScrollTime += waitPerScroll;
     }
 
-    logger.debug({ scrollAttempts }, "Finished scrolling");
+    logger.debug({ anchorCount: previousAnchorCount, totalScrollTime }, "Finished scrolling");
   }
 
   private buildQuestFromData(
@@ -535,14 +591,14 @@ export class ZealyQuestScraper {
   private decodeHtmlEntities(text: string): string {
   return text
     .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
+    .replace(/&/g, "&")
+    .replace(/</g, "<")
+    .replace(/>/g, ">")
+    .replace(/"/g, '"')
+    .replace(/'/g, "'")
     .replace(/&apos;/g, "'")
     .trim();
-}
+  }
 
 
   private extractFromHeading(html: string): string | null {
