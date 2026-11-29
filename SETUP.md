@@ -46,16 +46,17 @@ This is a **personal Telegram bot** that monitors Zealy questboards and notifies
 2. Send `/newbot`
 3. Choose name: `My Zealy Tracker`
 4. Choose username: `myzealytracker_bot`
-5. **Copy the token** (looks like `123456789:ABCdefGHIjklMNOpqrsTUVwxyz`)
+5. **Copy the bot token** (looks like `123456789:ABCdefGHIjklMNOpqrsTUVwxyz`)
 
 ---
 
 ## Step 2: Get Your Chat ID
 
-1. Start a chat with your new bot
+1. Start a chat with your bot
 2. Send any message (e.g., "hello")
 3. Open in browser: `https://api.telegram.org/bot<YOUR_TOKEN>/getUpdates`
-4. Find `"chat":{"id":123456789,...}` → **copy that number**
+4. Find your `chat.id` in the response
+5. Add it to `OWNER_TELEGRAM_CHAT_ID` in `.env`
 
 ---
 
@@ -154,9 +155,9 @@ Initial scan completed. Use /scan minebit to scan manually.
 
 | Command | Description | Example |
 |---------|-------------|---------|
-| `/start` | Register your chat, show welcome | `/start` |
+| `/start` | Register your chat ID and welcome message | `/start` |
 | `/help` | List all commands | `/help` |
-| `/status` | Bot stats (projects, quests, last scan) | `/status` |
+| `/status` | Show bot status and statistics | `/status` |
 | `/projects` | List tracked projects with quest counts | `/projects` |
 | `/addproject <URL>` | Add new Zealy questboard | `/addproject https://zealy.io/cw/minebit/questboard/` |
 | `/scan` | Scan all active projects now | `/scan` |
@@ -164,6 +165,17 @@ Initial scan completed. Use /scan minebit to scan manually.
 | `/pause <slug>` | Stop auto-scanning a project | `/pause minebit` |
 | `/resume <slug>` | Resume auto-scanning | `/resume minebit` |
 | `/remove <slug>` | Delete project (with confirmation) | `/remove minebit` |
+
+---
+
+## How Duplicate Detection Works
+
+1. Each quest has a unique `questId` (from the anchor's `id` attribute or URL segment)
+2. On each scan, quests are compared against the database by `questId`
+3. If `questId` exists: update `lastSeenAt`, don't notify
+4. If `questId` is new: save to database, add to `newQuests[]` array
+5. After scan completes: if `newQuests.length > 0`, send grouped notification
+6. Initial scan: saves quests without sending notifications (configurable)
 
 ---
 
@@ -175,7 +187,7 @@ When new quests are found, you receive:
 🚨 NEW ZEALY QUESTS DETECTED
 
 🏗 Project: Minebit
-━━━━━━━━━━━━━━━━━━━━━━━━━━
+━━━━━━━━━━━━━━━━━━━━━━━━━━━
 📌 Follow Minebit on X
 💎 Reward: 500 XP
 🔗 Open Quest: https://zealy.io/...
@@ -183,7 +195,7 @@ When new quests are found, you receive:
 📌 Join Minebit Discord
 💎 Reward: 1000 XP
 🔗 Open Quest: https://zealy.io/...
-━━━━━━━━━━━━━━━━━━━━━━━━━━
+━━━━━━━━━━━━━━━━━━━━━━━━━
 
 🎯 2 New Tasks Available
 ```
@@ -195,8 +207,6 @@ Each quest has an **🚀 Open Quest** button that opens the quest page directly.
 ## Project Status Indicators
 
 ```
-/projects output:
-
 📊 TRACKED PROJECTS
 
 🟢 Minebit
@@ -225,6 +235,10 @@ Last Scan: 1 hour ago
 | "Scan failed" | Check logs - usually network timeout or Zealy blocked bot |
 | "No quests found" | Zealy may have changed HTML; check selectors |
 | Chromium not found | Run `pnpm exec playwright install chromium` |
+| Bot not starting | Check `.env` file for required variables |
+| Database connection issues | Verify `DATABASE_URL` is correct and Prisma client is generated |
+| High CPU usage | Reduce scan frequency or enable headless mode |
+| Memory leaks | Restart the bot or use PM2 for process management |
 
 ---
 
@@ -292,37 +306,6 @@ pnpm exec prisma migrate reset
 
 # View schema
 cat prisma/schema.prisma
-```
-
----
-
-## File Structure Reference
-
-```
-zealy-quest-tracker/
-├── .env                    # YOUR CONFIG (don't commit)
-├── .env.example            # Template
-├── prisma/
-│   └── schema.prisma       # Database schema
-├── src/
-│   ├── index.ts            # Entry point
-│   ├── bot/
-│   │   ├── bot.ts          # Telegraf setup
-│   │   └── commands.ts     # All command handlers
-│   ├── scraper/
-│   │   ├── zealy-scraper.ts    # Playwright scraping
-│   │   ├── quest-extractor.ts  # Parse quest data
-│   │   └── selectors.ts        # CSS selectors
-│   ├── services/
-│   │   ├── project-service.ts
-│   │   ├── quest-service.ts
-│   │   ├── scan-service.ts
-│   │   ├── scheduler-service.ts
-│   │   └── notification-service.ts
-│   ├── config/env.ts       # Zod validation
-│   ├── utils/logger.ts     # Pino logging
-│   └── types/index.ts      # TypeScript types
-└── tests/                  # Vitest tests
 ```
 
 ---

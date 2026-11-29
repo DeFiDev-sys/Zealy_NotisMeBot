@@ -138,6 +138,14 @@ pnpm build
 pnpm start
 ```
 
+You should see:
+```
+[INFO] Starting Zealy Quest Tracker...
+[INFO] Database connected
+[INFO] Bot started successfully
+[INFO] Starting scheduler with 5 minute interval
+```
+
 ## Adding a Zealy Project
 
 1. Go to the Zealy questboard page (e.g., `https://zealy.io/cw/minebit/questboard/`)
@@ -156,18 +164,18 @@ The bot will:
 
 ## Commands
 
-| Command | Description |
-|---------|-------------|
-| `/start` | Register your chat ID and welcome message |
-| `/help` | Show available commands |
-| `/status` | Show bot status and statistics |
-| `/projects` | List all tracked projects |
-| `/addproject <URL>` | Add a new Zealy questboard |
-| `/scan` | Scan all active projects |
-| `/scan <slug>` | Scan a specific project |
-| `/pause <slug>` | Pause monitoring for a project |
-| `/resume <slug>` | Resume monitoring for a project |
-| `/remove <slug>` | Remove a project (with confirmation) |
+| Command | Description | Example |
+|---------|-------------|---------|
+| `/start` | Register your chat ID and welcome message | `/start` |
+| `/help` | Show available commands | `/help` |
+| `/status` | Show bot status and statistics | `/status` |
+| `/projects` | List all tracked projects | `/projects` |
+| `/addproject <URL>` | Add a new Zealy questboard | `/addproject https://zealy.io/cw/minebit/questboard/` |
+| `/scan` | Scan all active projects now | `/scan` |
+| `/scan <slug>` | Scan specific project | `/scan minebit` |
+| `/pause <slug>` | Stop auto-scanning a project | `/pause minebit` |
+| `/resume <slug>` | Resume auto-scanning | `/resume minebit` |
+| `/remove <slug>` | Delete project (with confirmation) | `/remove minebit` |
 
 ## How Duplicate Detection Works
 
@@ -175,8 +183,8 @@ The bot will:
 2. On each scan, quests are compared against the database by `questId`
 3. If `questId` exists: update `lastSeenAt`, don't notify
 4. If `questId` is new: save to database, add to `newQuests[]` array
-4. After scan completes: if `newQuests.length > 0`, send grouped notification
-5. Initial scan: saves quests without sending notifications (configurable)
+5. After scan completes: if `newQuests.length > 0`, send grouped notification
+6. Initial scan: saves quests without sending notifications (configurable)
 
 ## Known Limitations
 
@@ -198,63 +206,140 @@ model Project {
   projectSlug          String   @unique
   projectName          String
   isActive             Boolean  @default(true)
-  scanIntervalMinutes  Int      @default(5)
-  notifyOnInitialScan  Boolean  @default(false)
-  lastCheckedAt        DateTime?
   createdAt            DateTime @default(now())
   updatedAt            DateTime @updatedAt
 }
 
 model Quest {
-  id             String   @id @default(cuid())
-  questId        String   @unique
-  projectId      String
-  questName      String
-  questUrl       String
-  reward         String?
-  firstDetectedAt DateTime @default(now())
-  lastSeenAt     DateTime @default(now())
-  notificationSent Boolean  @default(false)
-}
-
-model Scan {
-  id              String   @id @default(cuid())
-  projectId       String
-  startedAt       DateTime @default(now())
-  completedAt     DateTime?
-  status          String   @default("PENDING")
-  questsFound     Int      @default(0)
-  newQuestsFound  Int      @default(0)
-  errorMessage    String?
-}
-
-model NotificationLog {
-  id          String   @id @default(cuid())
-  projectId   String
-  message     String
-  status      String   @default("PENDING")
-  sentAt      DateTime?
-  errorMessage String?
+  id                   String   @id @default(cuid())
+  questId              String   @unique
+  project             Project   @relation(fields: [projectId], references: [id])
+  projectId            String
+  url                  String
+  title                String
+  description          String
+  reward               String
+  difficulty           String
+  status               String   @default(pending)
+  lastSeenAt           DateTime @default(now())
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
 }
 ```
 
-## Development
+## Project Status Indicators
 
-Run tests:
-```bash
-pnpm test
+```
+📊 TRACKED PROJECTS
+
+🟢 Minebit
+Status: Monitoring
+Quests: 15
+Last Scan: 2 minutes ago
+
+🔴 AnotherProject
+Status: Paused
+Quests: 8
+Last Scan: 1 hour ago
 ```
 
-Run tests in watch mode:
-```bash
-pnpm test:watch
+- 🟢 = Active (auto-scanning)
+- 🔴 = Paused (manual scan only)
+
+## Troubleshooting
+
+| Issue | Solution |
+|-------|----------|
+| "Bot not responding" | Check `TELEGRAM_BOT_TOKEN` is correct, bot is running |
+| "⛔ Unauthorized" | You're not the `OWNER_TELEGRAM_CHAT_ID` |
+| "Invalid Zealy URL" | Must be `https://zealy.io/cw/{slug}/questboard/` |
+| "Scan failed" | Check logs - usually network timeout or Zealy blocked bot |
+| "No quests found" | Zealy may have changed HTML; check selectors |
+| Chromium not found | Run `pnpm exec playwright install chromium` |
+| Bot not starting | Check `.env` file for required variables |
+| Database connection issues | Verify `DATABASE_URL` is correct and Prisma client is generated |
+| High CPU usage | Reduce scan frequency or enable headless mode |
+| Memory leaks | Restart the bot or use PM2 for process management |
+
+## Customization
+
+### Change Scan Interval
+Per-project: not yet implemented (uses `DEFAULT_SCAN_INTERVAL`)
+Global: edit `DEFAULT_SCAN_INTERVAL` in `.env` (minutes)
+
+### Enable Initial Scan Notifications
+By default, first scan saves quests silently. To notify on initial scan:
+```env
+# Not yet implemented per-project, but you can modify project-service.ts
+notifyOnInitialScan=true
 ```
 
-Open Prisma Studio:
+### Adjust Suspicious Scan Threshold
+If Zealy often returns fewer quests temporarily:
+```env
+MIN_EXPECTED_QUEST_RATIO=0.1  # Allow 90% drop before flagging
+```
+
+## Running in Production (Linux)
+
 ```bash
+# Use PM2 for process management
+pnpm install -g pm2
+pnpm build
+pm2 start dist/index.js --name zealy-tracker
+pm2 save
+pm2 startup
+```
+
+Or systemd service:
+```ini
+# /etc/systemd/system/zealy-tracker.service
+[Unit]
+Description=Zealy Quest Tracker
+After=network.target
+
+[Service]
+Type=simple
+User=youruser
+WorkingDirectory=/path/to/zealy-quest-tracker
+ExecStart=/usr/bin/node dist/index.js
+Restart=on-failure
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=multi-user.target
+```
+
+## Database Management
+
+```bash
+# Open Prisma Studio (web UI)
 pnpm db:studio
+
+# Reset database (careful - deletes all data)
+pnpm exec prisma migrate reset
+
+# View schema
+cat prisma/schema.prisma
 ```
 
-## License
+## Security Notes
 
-MIT
+- **Never commit `.env`** - contains bot token
+- **Set `OWNER_TELEGRAM_CHAT_ID`** - prevents unauthorized access
+- **Bot token = full control** - treat like a password
+- **Runs locally** - no external servers see your data
+
+## Support
+
+Check logs for errors:
+```bash
+pnpm dev  # Shows structured logs
+```
+
+Common log prefixes:
+- `[bot]` - Telegram events
+- `[zealy-scraper]` - Scraping activity
+- `[scan-service]` - Scan orchestration
+- `[notification-service]` - Message sending
+- `[scheduler-service]` - Scheduled runs
