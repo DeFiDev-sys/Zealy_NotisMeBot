@@ -10,6 +10,8 @@ function getCommandName(ctx: Context): string | undefined {
   return ctx.message.text.split(" ")[0]?.slice(1);
 }
 
+export const telegraf: Telegraf<Context> = new Telegraf<Context>(env.TELEGRAM_BOT_TOKEN);
+
 export function createBot(): Telegraf<Context> {
   if (!env.TELEGRAM_BOT_TOKEN) {
     throw new Error("TELEGRAM_BOT_TOKEN is required");

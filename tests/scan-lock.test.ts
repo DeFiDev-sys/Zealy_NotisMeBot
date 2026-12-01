@@ -29,6 +29,9 @@ vi.mock("../src/database/prisma", () => ({
       upsert: vi.fn(),
       update: vi.fn(),
     },
+    telegramOwner: {
+      findFirst: vi.fn(),
+    },
   },
 }));
 
@@ -37,6 +40,10 @@ vi.mock("../src/services/project-service", () => ({
   projectService: {
     findById: vi.fn(),
     updateLastChecked: vi.fn(),
+    updateLastScanStarted: vi.fn(),
+    setEffectiveInterval: vi.fn(),
+    resetCleanScans: vi.fn(),
+    incrementCleanScans: vi.fn(),
   },
 }));
 
