@@ -419,7 +419,7 @@ export class ZealyQuestScraper {
         }
 
         const result = this.evaluateScanResult(quests, previousQuestCount);
-
+        // Log summary of scan result
         const summary = {
           projectSlug,
           status: result.status,
