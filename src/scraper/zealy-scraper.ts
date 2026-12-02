@@ -194,7 +194,7 @@ export class ZealyQuestScraper {
       logger.debug("Resource blocking enabled (images, media, fonts, analytics)");
     }
 
-    logger.info("Browser context initialized with resource blocking");
+    logger.debug("Browser context initialized with resource blocking");
   }
 
   async close(): Promise<void> {
@@ -337,7 +337,7 @@ export class ZealyQuestScraper {
       const quests: NormalizedQuest[] = [];
 
       try {
-        logger.info({ url, projectSlug, attempt: attempt + 1 }, "Starting scan");
+        logger.debug({ url, projectSlug, attempt: attempt + 1 }, "Starting scan");
 
         // Global navigation gate: max one page.goto to zealy.io every 800ms + jitter
         await defaultNavigationGate.waitForTurn();
@@ -420,13 +420,20 @@ export class ZealyQuestScraper {
 
         const result = this.evaluateScanResult(quests, previousQuestCount);
 
+        const summary = {
+          projectSlug,
+          status: result.status,
+          questsFound: result.questsFound,
+          durationMs: Date.now() - startTime,
+        };
+
         // If result is suspicious, don't retry
         if (result.status === "suspicious") {
-          logger.info({ projectSlug, ...result, duration: Date.now() - startTime }, "Scan completed (suspicious, no retry)");
+          logger.info(summary, "Scan completed (suspicious, no retry)");
           return result;
         }
 
-        logger.info({ projectSlug, ...result, duration: Date.now() - startTime }, "Scan completed");
+        logger.info(summary, "Scan completed");
         return result;
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error));
