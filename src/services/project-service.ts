@@ -39,7 +39,6 @@ async function enrichWithStats(project: {
   lastScanStartedAt: Date | null;
   effectiveIntervalSec: number | null;
   consecutiveCleanScans: number;
-  lastCompletedScanAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }): Promise<ProjectWithStats> {
@@ -61,7 +60,6 @@ async function enrichWithStats(project: {
     ...project,
     questCount,
     lastScanAt,
-    lastCompletedScanAt: project.lastCompletedScanAt,
   };
 }
 

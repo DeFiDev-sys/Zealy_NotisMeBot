@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
-/* Mock env before anything else */
+// Mock env before anything else
 vi.mock("../src/config/env", () => ({
   env: {
     TELEGRAM_BOT_TOKEN: "test-token",
@@ -15,14 +15,14 @@ vi.mock("../src/config/env", () => ({
     MAX_CONCURRENT_SCANS: 2,
     SCRAPER_BLOCK_RESOURCES: true,
     SCRAPER_MAX_SCROLL_MS: 15000,
-    NOTIFY_REDROPS: true,
-    REDROP_MIN_ABSENCE_MINUTES: 30,
-    REDROP_DRY_RUN: false,
-    NOTIFY_TIMEZONE: "UTC",
   },
   isOwner: vi.fn(),
 }));
 
+import { prisma } from "../src/database/prisma";
+import { scanService } from "../src/services/scan-service";
+
+// Mock prisma
 vi.mock("../src/database/prisma", () => ({
   prisma: {
     scan: {
@@ -32,15 +32,10 @@ vi.mock("../src/database/prisma", () => ({
     telegramOwner: {
       findFirst: vi.fn(),
     },
-    quest: {
-      findMany: vi.fn(),
-    },
-    project: {
-      update: vi.fn(),
-    },
   },
 }));
 
+// Mock projectService
 vi.mock("../src/services/project-service", () => ({
   projectService: {
     findById: vi.fn(),
@@ -52,25 +47,22 @@ vi.mock("../src/services/project-service", () => ({
   },
 }));
 
+// Mock questService
 vi.mock("../src/services/quest-service", () => ({
   questService: {
     countByProjectId: vi.fn(),
-    findByQuestId: vi.fn(),
-    findByProjectId: vi.fn(),
-    findMany: vi.fn(),
   },
 }));
 
+// Mock createScraper
 vi.mock("../src/scraper/zealy-scraper", () => ({
   createScraper: vi.fn(),
   ZealyQuestScraper: class {},
 }));
 
-import { prisma } from "../src/database/prisma";
 import { projectService } from "../src/services/project-service";
 import { questService } from "../src/services/quest-service";
 import { createScraper } from "../src/scraper/zealy-scraper";
-import { scanService } from "../src/services/scan-service";
 
 describe("scanService lock handling", () => {
   const projectId = "test-project-id";
@@ -78,7 +70,7 @@ describe("scanService lock handling", () => {
   beforeEach(() => {
     vi.clearAllMocks();
 
-    /* Default mocks */
+    // Default mocks
     (projectService.findById as any).mockResolvedValue({
       id: projectId,
       url: "https://zealy.io/cw/test/questboard/",
@@ -88,14 +80,12 @@ describe("scanService lock handling", () => {
     });
 
     (questService.countByProjectId as any).mockResolvedValue(0);
-    (questService.findByQuestId as any).mockResolvedValue(null);
-    (questService.findByProjectId as any).mockResolvedValue([]);
-    (questService.findMany as any).mockResolvedValue([]);
-    (prisma.quest.findMany as any).mockResolvedValue([]);
-    (prisma.telegramOwner.findFirst as any).mockResolvedValue(null);
-    (prisma.scan.upsert as any).mockResolvedValue({ id: "scan-1" });
-    (prisma.scan.update as any).mockResolvedValue({});
-    (prisma.project.update as any).mockResolvedValue({});
+
+    const mockScraper = {
+      scanProject: vi.fn(),
+      close: vi.fn(),
+    };
+    (createScraper as any).mockResolvedValue(mockScraper);
   });
 
   afterEach(() => {
@@ -106,17 +96,18 @@ describe("scanService lock handling", () => {
     const upsertError = new Error("Database connection failed");
     (prisma.scan.upsert as any).mockRejectedValue(upsertError);
 
-    /* Verify lock is initially free */
+    // Verify lock is initially free
     expect(scanService.isScanning(projectId)).toBe(false);
 
-    /* Call scanProject and expect it to throw */
+    // Call scanProject and expect it to throw
     await expect(scanService.scanProject(projectId)).rejects.toThrow("Database connection failed");
 
-    /* Lock should be released */
+    // Lock should be released
     expect(scanService.isScanning(projectId)).toBe(false);
   });
 
   it("releases lock when createScraper throws", async () => {
+    (prisma.scan.upsert as any).mockResolvedValue({ id: "scan-1" });
     const createError = new Error("Browser launch failed");
     (createScraper as any).mockRejectedValue(createError);
 
@@ -128,6 +119,8 @@ describe("scanService lock handling", () => {
   });
 
   it("releases lock when scraper.scanProject throws", async () => {
+    (prisma.scan.upsert as any).mockResolvedValue({ id: "scan-1" });
+
     const scanError = new Error("Navigation timeout");
     const mockScraper = {
       scanProject: vi.fn().mockRejectedValue(scanError),
@@ -143,6 +136,8 @@ describe("scanService lock handling", () => {
   });
 
   it("releases lock on successful completion", async () => {
+    (prisma.scan.upsert as any).mockResolvedValue({ id: "scan-1" });
+
     const mockScraper = {
       scanProject: vi.fn().mockResolvedValue({
         quests: [],

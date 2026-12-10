@@ -36,7 +36,6 @@ export interface ProjectWithStats {
   lastScanStartedAt: Date | null;
   effectiveIntervalSec: number | null;
   consecutiveCleanScans: number;
-  lastCompletedScanAt: Date | null;
   questCount: number;
   lastScanAt: Date | null;
 }

@@ -1,12 +1,11 @@
 import { prisma } from "../database/prisma";
-import { ScanResult, NormalizedQuest, ProjectWithStats } from "../types";
+import { ScanResult } from "../types";
 import { createScraper, ZealyQuestScraper } from "../scraper/zealy-scraper";
 import { questService } from "./quest-service";
 import { projectService } from "./project-service";
 import { notificationService } from "./notification-service";
 import { createLogger } from "../utils/logger";
 import { env } from "../config/env";
-import { detectRedrops } from "./redrop-detector";
 
 const logger = createLogger("scan-service");
 
@@ -18,173 +17,23 @@ export interface ScanService {
   hasInFlightScans(): boolean;
 }
 
-export interface QuestForRedrop {
-  questId: string;
-  questName: string;
-  questUrl: string;
-  reward: string | null;
-  lastSeenAt: Date;
-  firstDetectedAt: Date;
-  lastDroppedAt: Date | null;
-  dropCount: number;
-}
-
-async function processQuests(quests: ScanResult["quests"], projectId: string): Promise<NormalizedQuest[]> {
-  // Extract quest IDs for batch query
-  const questIds = quests.map((q) => q.questId);
-
-  // Single findMany for all quests in this scan
-  const existingQuests = await prisma.quest.findMany({
-    where: { questId: { in: questIds } },
-    select: {
-      questId: true,
-      questName: true,
-      questUrl: true,
-      reward: true,
-      lastSeenAt: true,
-      firstDetectedAt: true,
-      lastDroppedAt: true,
-      dropCount: true,
-    },
-  });
-
-  // Map existing quests by questId for in-memory classification
-  const existingMap = new Map(
-    existingQuests.map((q) => [q.questId, q])
-  );
-
-  // Get project info for minAbsenceMs calculation
-  const project = await projectService.findById(projectId);
-
-  // Calculate minAbsenceMs = max(REDROP_MIN_ABSENCE_MINUTES, 3 * project's effective scan interval)
-  const minAbsenceMs = Math.max(
-    Number(env.REDROP_MIN_ABSENCE_MINUTES ?? 30) * 60 * 1000,
-    3 * (project?.effectiveIntervalSec ?? project?.scanIntervalSeconds ?? 300) * 1000
-  );
-
-  // Classify new vs existing in memory
-  const newQuests: typeof quests = [];
-  const existingQuestObjects: QuestForRedrop[] = [];
+async function processQuests(quests: ScanResult["quests"], projectId: string) {
+  const newQuests: ScanResult["quests"] = [];
 
   for (const quest of quests) {
-    const existing = existingMap.get(quest.questId);
+    const existing = await questService.findByQuestId(quest.questId);
 
     if (existing) {
-      // Existing quest - check if it's a redrop using lastSeenAt BEFORE update
-      existingQuestObjects.push({
-        questId: existing.questId,
-        questName: existing.questName,
-        questUrl: existing.questUrl,
-        reward: existing.reward,
-        lastSeenAt: existing.lastSeenAt,
-        firstDetectedAt: existing.firstDetectedAt,
-        lastDroppedAt: existing.lastDroppedAt,
-        dropCount: existing.dropCount,
-      });
+      await questService.updateLastSeen(quest.questId);
     } else {
-      // New quest
-      newQuests.push(quest);
-    }
-  }
-
-  // Run redrop detection on existing quests using lastSeenAt values BEFORE this scan
-  let redropQuests: QuestForRedrop[] = [];
-  if (existingQuestObjects.length > 0 && project?.lastCompletedScanAt) {
-    redropQuests = await detectRedrops({
-      existingQuests: existingQuestObjects,
-      prevCompletedScanAt: project.lastCompletedScanAt,
-      now: new Date(),
-      minAbsenceMs,
-    });
-  }
-
-  // Create new quests in batch with skipDuplicates
-  if (newQuests.length > 0) {
-    const created = await prisma.quest.createManyAndReturn({
-      data: newQuests.map((q) => ({
-        questId: q.questId,
-        projectId,
-        questName: q.questName,
-        questUrl: q.questUrl,
-        reward: q.reward,
-        firstDetectedAt: q.detectedAt ?? new Date(),
-        lastSeenAt: q.detectedAt ?? new Date(),
-        notificationSent: false,
-      })),
-      skipDuplicates: true,
-    });
-
-    // Filter to only those actually created (handle race condition)
-    const createdIds = new Set(created.map((c) => c.questId));
-    const reallyNewQuests = newQuests.filter((q) => createdIds.has(q.questId));
-
-    // Log new quest notification for first scan only
-    if (reallyNewQuests.length > 0) {
-      // New quests keep existing "new quest" behavior - send notification
-      const owner = await prisma.telegramOwner.findFirst();
-      if (owner) {
-        await notificationService.sendNewQuestsNotification(
-          owner.chatId,
-          project!.projectName,
-          project!.projectSlug,
-          reallyNewQuests.map((q) => ({
-            questId: q.questId,
-            projectSlug: project!.projectSlug,
-            projectName: project!.projectName,
-            questName: q.questName,
-            questUrl: q.questUrl,
-            reward: q.reward,
-            detectedAt: new Date(),
-          }))
-        );
-        for (const quest of reallyNewQuests) {
-          await questService.markNotificationSent(quest.questId);
-        }
+      const created = await questService.createMany([quest], projectId);
+      if (created.length > 0) {
+        newQuests.push(...created);
       }
     }
   }
 
-  // Update existing quests and record redrops in batch
-  if (redropQuests.length > 0) {
-    const now = new Date();
-
-    // Update Quest rows: lastDroppedAt = now, dropCount + 1
-    await prisma.$executeRaw`
-      UPDATE "Quest"
-      SET "lastDroppedAt" = ${now}, "dropCount" = "dropCount" + 1
-      WHERE "questId" IN (${redropQuests.map((q) => q.questId)})
-    `;
-
-    // Create QuestDrop rows in batch
-    const dropRows = redropQuests.map((q) => ({
-      questId: q.questId,
-      projectId,
-      droppedAt: now,
-      lastSeenBeforeAt: q.lastSeenAt,
-      previousDropAt: q.lastDroppedAt ?? q.firstDetectedAt,
-      absentMs: BigInt((project!.lastCompletedScanAt ?? now).getTime() - q.lastSeenAt.getTime()),
-      gapMs: BigInt(now.getTime() - (q.lastDroppedAt?.getTime() ?? q.firstDetectedAt.getTime())),
-      notified: false,
-    }));
-
-    await prisma.questDrop.createMany({
-      data: dropRows,
-      skipDuplicates: true,
-    });
-
-    // Return redrop quests for notification
-    return redropQuests.map((q) => ({
-      questId: q.questId,
-      projectSlug: project!.projectSlug,
-      projectName: project!.projectName,
-      questName: q.questName,
-      questUrl: q.questUrl,
-      reward: q.reward,
-      detectedAt: now,
-    }));
-  }
-
-  return [];
+  return newQuests;
 }
 
 /**
@@ -192,7 +41,7 @@ async function processQuests(quests: ScanResult["quests"], projectId: string): P
  * - On suspicious/failed/non-200: double interval up to 10 min, alert once
  * - On clean: increment counter, halve back toward configured after 3 clean scans
  */
-async function adjustProjectInterval(projectId: string, result: ScanResult, project: ProjectWithStats) {
+async function adjustProjectInterval(projectId: string, result: ScanResult, project: any) {
   const maxIntervalSec = 10 * 60; // 10 minutes
   const configuredInterval = project.scanIntervalSeconds || 300;
   const currentEffective = project.effectiveIntervalSec ?? configuredInterval;
@@ -332,7 +181,8 @@ export const scanService: ScanService = {
       // Note: scraper.close() only closes the context, not the shared browser
       await scraper.close();
 
-      let newQuests: NormalizedQuest[] = [];
+      let newQuests: typeof result.quests = [];
+      let newQuestsFound = 0;
 
       if (result.status === "completed") {
         const dbDiffStart = Date.now();
@@ -340,9 +190,9 @@ export const scanService: ScanService = {
         const dbDiffDuration = Date.now() - dbDiffStart;
         logger.debug({ projectId, dbDiffDuration }, "DB diff completed");
         newQuests = newQuestObjects;
+        newQuestsFound = newQuestObjects.length;
       }
 
-      const newQuestsFound = newQuests.length;
       const finalResult: ScanResult = {
         ...result,
         newQuests,
@@ -365,16 +215,6 @@ export const scanService: ScanService = {
           // Exhaustive check - this will error at compile time if new status is added
           const _exhaustive: never = result.status;
           throw new Error(`Unknown scraper status: ${_exhaustive}`);
-      }
-
-      // ONLY update lastCompletedScanAt on COMPLETED scans
-      if (result.status === "completed") {
-        await prisma.project.update({
-          where: { id: projectId },
-          data: {
-            lastCompletedScanAt: scanStartedAt,
-          },
-        });
       }
 
       await prisma.scan.update({

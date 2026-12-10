@@ -30,7 +30,6 @@ model Project {
   lastScanStartedAt     DateTime?
   effectiveIntervalSec  Int?
   consecutiveCleanScans Int      @default(0)
-  lastCompletedScanAt   DateTime?
   createdAt             DateTime @default(now())
   updatedAt             DateTime @updatedAt
 
@@ -49,13 +48,10 @@ model Quest {
   firstDetectedAt DateTime @default(now())
   lastSeenAt     DateTime @default(now())
   notificationSent Boolean  @default(false)
-  lastDroppedAt    DateTime?
-  dropCount        Int      @default(0)
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
   project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  drops QuestDrop[]
 
   @@index([projectId])
   @@index([questId])
@@ -88,22 +84,4 @@ model NotificationLog {
 
   @@index([projectId])
   @@index([status])
-}
-
-model QuestDrop {
-  id                String   @id @default(cuid())
-  questId           String
-  projectId         String
-  droppedAt         DateTime
-  lastSeenBeforeAt  DateTime
-  previousDropAt    DateTime
-  absentMs          BigInt
-  gapMs             BigInt
-  notified          Boolean  @default(false)
-  createdAt         DateTime @default(now())
-
-  quest Quest @relation(fields: [questId], references: [questId], onDelete: Cascade)
-
-  @@index([questId, droppedAt])
-  @@index([projectId, notified])
 }

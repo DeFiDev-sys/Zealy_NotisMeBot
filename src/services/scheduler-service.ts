@@ -51,128 +51,6 @@ function isDue(project: {
   return Date.now() - new Date(project.lastScanStartedAt).getTime() >= jitteredIntervalMs;
 }
 
-async function sendRedropNotifications(projectId: string, projectName: string, projectSlug: string) {
-  // Load QuestDrop rows for the project with notified=false and droppedAt within the last 7 days
-  const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-
-  const drops = await prisma.questDrop.findMany({
-    where: {
-      projectId,
-      notified: false,
-      droppedAt: { gte: sevenDaysAgo },
-    },
-    include: {
-      quest: {
-        select: {
-          questId: true,
-          questName: true,
-          questUrl: true,
-          reward: true,
-          dropCount: true,
-        },
-      },
-    },
-    orderBy: { droppedAt: "asc" },
-  });
-
-  if (drops.length === 0) return;
-
-  // Build drop info with cadence calculation
-  const dropInfos = await Promise.all(
-    drops.map(async (drop) => {
-      const quest = drop.quest;
-      const gapMs = Number(drop.gapMs);
-
-      // Calculate cadence from median of last 5 gaps
-      let cadence: string | undefined;
-      let nextExpectedAt: Date | undefined;
-
-      if (quest && quest.dropCount >= 2) {
-        // Get last 5 drops for this quest
-        const allDrops = await prisma.questDrop.findMany({
-          where: { questId: quest.questId },
-          orderBy: { droppedAt: "asc" },
-          take: 5,
-        });
-
-        if (allDrops.length >= 2) {
-          const gaps = allDrops.map((d, i) => {
-            if (i === 0) return Number(d.gapMs); // First drop uses gap from firstDetectedAt
-            return Number(d.gapMs);
-          }).slice(1); // Skip first gap (from firstDetectedAt)
-
-          if (gaps.length >= 2) {
-            const sortedGaps = [...gaps].sort((a, b) => a - b);
-            const medianGap = sortedGaps[Math.floor(sortedGaps.length / 2)];
-
-            if (medianGap >= 18 * 60 * 60 * 1000 && medianGap <= 30 * 60 * 60 * 1000) {
-              cadence = "daily (18-30h)";
-            } else if (medianGap >= 5.5 * 24 * 60 * 60 * 1000 && medianGap <= 8.5 * 24 * 60 * 60 * 1000) {
-              cadence = "weekly (5.5-8.5d)";
-            } else if (medianGap >= 26 * 24 * 60 * 60 * 1000 && medianGap <= 35 * 24 * 60 * 60 * 1000) {
-              cadence = "monthly (26-35d)";
-            } else {
-              const hours = Math.floor(medianGap / 3600000);
-              if (hours >= 24) {
-                cadence = `about every ${Math.floor(hours / 24)}d`;
-              } else {
-                cadence = `about every ${hours}h`;
-              }
-            }
-
-            nextExpectedAt = new Date(drop.droppedAt.getTime() + medianGap);
-          }
-        }
-      }
-
-      return {
-        questId: quest.questId,
-        questName: quest.questName,
-        questUrl: quest.questUrl,
-        reward: quest.reward,
-        droppedAt: drop.droppedAt,
-        previousDropAt: drop.previousDropAt,
-        absentMs: Number(drop.absentMs),
-        gapMs,
-        dropCount: quest.dropCount,
-        cadence,
-        nextExpectedAt,
-      };
-    })
-  );
-
-  // Guard against board-wide events: if more than 10 quests drop in one scan
-  if (dropInfos.length > 10) {
-    // Still record all, but send ONE summary message with count plus first 10
-    logger.warn({ projectId, count: dropInfos.length }, "Board-wide event detected: many quests dropped at once");
-  }
-
-  if (!env.NOTIFY_REDROPS) {
-    logger.info({ projectId, count: dropInfos.length }, "Redrop notifications disabled (NOTIFY_REDROPS=false)");
-    return;
-  }
-
-  // Send notification
-  const result = await notificationService.broadcastDrops(projectName, projectSlug, dropInfos);
-
-  // Log notification
-  await notificationService.logNotification(
-    projectId,
-    `Redrop notification: ${result.sent} sent, ${result.failed} failed`,
-    result.sent > 0 ? "SENT" : "FAILED",
-    result.failed > 0 ? "Some chats failed" : undefined
-  );
-
-  // Mark as notified only if at least one chat received it
-  if (result.sent > 0) {
-    const dropIds = drops.map((d) => d.id);
-    await prisma.questDrop.updateMany({
-      where: { id: { in: dropIds } },
-      data: { notified: true },
-    });
-  }
-}
-
 async function processProject(project: {
   id: string;
   projectName: string;
@@ -200,50 +78,44 @@ async function processProject(project: {
     const skippedCount = result.newQuests.length - recentlyDiscovered.length;
 
     if (recentlyDiscovered.length > 0) {
-      if (shouldNotify) {
-        // Use broadcastNewQuests to send to ALL chats
-        const broadcastResult = await notificationService.broadcastNewQuests(
-          project.projectName,
-          project.projectSlug,
-          recentlyDiscovered
-        );
-
-        // Mark quests notificationSent only if at least one chat received it
-        if (broadcastResult.sent > 0) {
-          await prisma.quest.updateMany({
-            where: { questId: { in: recentlyDiscovered.map((q) => q.questId) } },
-            data: { notificationSent: true },
-          });
-        }
-
-        if (skippedCount > 0) {
-          await notificationService.logNotification(
-            project.id,
-            `New quests: ${recentlyDiscovered.map((q) => q.questName).join(", ")} (${skippedCount} delayed)`,
-            "SENT"
+      const owner = await prisma.telegramOwner.findFirst();
+      if (owner) {
+        if (shouldNotify) {
+          await notificationService.sendNewQuestsNotification(
+            owner.chatId,
+            project.projectName,
+            project.projectSlug,
+            recentlyDiscovered
           );
+
+          for (const quest of recentlyDiscovered) {
+            await questService.markNotificationSent(quest.questId);
+          }
+
+          if (skippedCount > 0) {
+            await notificationService.logNotification(
+              project.id,
+              `New quests: ${recentlyDiscovered.map((q) => q.questName).join(", ")} (${skippedCount} delayed)`,
+              "SENT"
+            );
+          } else {
+            await notificationService.logNotification(
+              project.id,
+              `New quests: ${recentlyDiscovered.map((q) => q.questName).join(", ")}`,
+              "SENT"
+            );
+          }
         } else {
-          await notificationService.logNotification(
-            project.id,
-            `New quests: ${recentlyDiscovered.map((q) => q.questName).join(", ")}`,
-            "SENT"
-          );
+          for (const quest of recentlyDiscovered) {
+            await questService.markNotificationSent(quest.questId);
+          }
+          logger.info({ projectId: project.id, projectName: project.projectName }, "Initial scan completed, notifications skipped (notifyOnInitialScan=false)");
         }
       } else {
-        // Initial scan - don't notify, but mark as sent to avoid future notifications
-        await prisma.quest.updateMany({
-          where: { questId: { in: recentlyDiscovered.map((q) => q.questId) } },
-          data: { notificationSent: true },
-        });
-        logger.info({ projectId: project.id, projectName: project.projectName }, "Initial scan completed, notifications skipped (notifyOnInitialScan=false)");
+        logger.warn({ projectId: project.id }, "No Telegram owner found; new quests saved but not notified");
       }
     } else {
       logger.debug({ projectId: project.id }, "No recent new quests to notify (all discovered within 200ms)");
-    }
-
-    // Send redrop notifications after scan completes
-    if (result.status === "completed" && !isInitialScan) {
-      await sendRedropNotifications(project.id, project.projectName, project.projectSlug);
     }
 
     return { projectId: project.id, projectName: project.projectName, projectSlug: project.projectSlug, scanned: true, questsFound: result.questsFound, newQuests: result.newQuestsFound };
