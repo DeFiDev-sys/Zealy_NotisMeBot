@@ -24,6 +24,19 @@ export interface NotificationService {
   ): Promise<void>;
   sendAdminMessage(text: string): Promise<void>;
   broadcastNewQuests(projectName: string, projectSlug: string, quests: NormalizedQuest[]): Promise<BroadcastResult>;
+  broadcastDrops(projectName: string, projectSlug: string, drops: Array<{
+    questId: string;
+    questName: string;
+    questUrl: string;
+    reward: string | null;
+    droppedAt: Date;
+    previousDropAt: Date | null;
+    absentMs: number;
+    gapMs: number;
+    dropCount: number;
+    cadence?: string;
+    nextExpectedAt?: Date;
+  }>): Promise<BroadcastResult>;
   sendCycleSummaryNotification(chatId: string, message: string): Promise<void>;
   logNotification(
     projectId: string,
@@ -35,11 +48,11 @@ export interface NotificationService {
 
 function escapeDynamicText(text: string): string {
   return text
-    .replace(/&/g, "&")
-    .replace(/</g, "<")
-    .replace(/>/g, ">")
-    .replace(/"/g, "")
-    .replace(/'/g, "'");
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function formatQuestMessage(projectName: string, quests: NormalizedQuest[]): string {
@@ -64,9 +77,101 @@ function formatQuestMessage(projectName: string, quests: NormalizedQuest[]): str
   return lines.join("\n");
 }
 
+function formatDropMessage(
+  projectName: string,
+  projectSlug: string,
+  drops: Array<{
+    questId: string;
+    questName: string;
+    questUrl: string;
+    reward: string | null;
+    droppedAt: Date;
+    previousDropAt: Date | null;
+    absentMs: number;
+    gapMs: number;
+    dropCount: number;
+    cadence?: string;
+    nextExpectedAt?: Date;
+  }>
+): string {
+  const lines = [
+    "🔁 <b>DROPPED AGAIN</b>",
+    "",
+    `🏗 <b>Project:</b> ${escapeDynamicText(projectName)}`,
+    "━━━━━━━━━━━━━━━━━━━━━━━━━",
+  ];
+
+  for (const drop of drops) {
+    lines.push(`📌 ${escapeDynamicText(drop.questName)}`);
+    if (drop.reward) {
+      lines.push(`💎 Reward: ${escapeDynamicText(drop.reward)}`);
+    }
+    lines.push(`🔗 <a href="${escapeDynamicText(drop.questUrl)}">Open Quest</a>`);
+
+    // Format times in NOTIFY_TIMEZONE and UTC
+    const tz = env.NOTIFY_TIMEZONE || "UTC";
+    const dropTimeTz = drop.droppedAt.toLocaleString("en-US", { timeZone: tz });
+    const dropTimeUtc = drop.droppedAt.toISOString().replace("T", " ").replace("Z", " UTC");
+    lines.push(`⏰ Drop time: ${dropTimeTz} (${tz}) / ${dropTimeUtc}`);
+
+    if (drop.previousDropAt) {
+      const prevTimeTz = drop.previousDropAt.toLocaleString("en-US", { timeZone: tz });
+      const prevTimeUtc = drop.previousDropAt.toISOString().replace("T", " ").replace("Z", " UTC");
+      lines.push(`⏮ Previous drop: ${prevTimeTz} (${tz}) / ${prevTimeUtc}`);
+    } else {
+      lines.push(`⏮ Previous drop: First drop ever`);
+    }
+
+    // Format gap
+    const gapMs = drop.gapMs;
+    const gapHours = Math.floor(gapMs / 3600000);
+    const gapMinutes = Math.floor((gapMs % 3600000) / 60000);
+    if (gapHours >= 24) {
+      const gapDays = Math.floor(gapHours / 24);
+      const remHours = gapHours % 24;
+      lines.push(`⏱ Gap: ${gapDays}d ${remHours}h after the last drop`);
+    } else {
+      lines.push(`⏱ Gap: ${gapHours}h ${gapMinutes}m after the last drop`);
+    }
+
+    // Format absence (how long off the board)
+    const absentMs = drop.absentMs;
+    const absentHours = Math.floor(absentMs / 3600000);
+    const absentMinutes = Math.floor((absentMs % 3600000) / 60000);
+    if (absentHours >= 24) {
+      const absentDays = Math.floor(absentHours / 24);
+      const remHours = absentHours % 24;
+      lines.push(`📵 Off board: ${absentDays}d ${remHours}h`);
+    } else {
+      lines.push(`📵 Off board: ${absentHours}h ${absentMinutes}m`);
+    }
+
+    lines.push(`🔢 Total drops: ${drop.dropCount}`);
+
+    if (drop.cadence && drop.nextExpectedAt) {
+      const nextTz = drop.nextExpectedAt.toLocaleString("en-US", { timeZone: tz });
+      const nextUtc = drop.nextExpectedAt.toISOString().replace("T", " ").replace("Z", " UTC");
+      lines.push(`📅 Cadence: ${drop.cadence} — next expected around ${nextTz} (${tz}) / ${nextUtc}`);
+    }
+
+    lines.push("━━━━━━━━━━━━━━━━━━━━━━━━━━");
+  }
+
+  lines.push("", `🔁 <b>${drops.length} Quest${drops.length > 1 ? "s" : ""} Dropped Again</b>`);
+
+  return lines.join("\n");
+}
+
 function createInlineKeyboard(quests: NormalizedQuest[]): { inline_keyboard: any[] } {
   const buttons = quests.map(quest => [
     { text: "🚀 Open Quest", url: quest.questUrl },
+  ]);
+  return { inline_keyboard: buttons };
+}
+
+function createDropInlineKeyboard(drops: Array<{ questUrl: string }>): { inline_keyboard: any[] } {
+  const buttons = drops.map(drop => [
+    { text: "🚀 Open Quest", url: drop.questUrl },
   ]);
   return { inline_keyboard: buttons };
 }
@@ -161,6 +266,71 @@ async function broadcastNewQuests(
   }
 
   const message = formatQuestMessage(projectName, quests);
+  const keyboard = createInlineKeyboard(quests);
+  const details: Array<{ chatId: string; status: string; errorMessage?: string }> = [];
+  let sent = 0;
+  let failed = 0;
+
+  const concurrencyLimit = 3;
+  let running = 0;
+  const tasks: Array<Promise<void>> = [];
+
+  for (const chat of chats) {
+    while (running >= concurrencyLimit) {
+      await new Promise(r => setTimeout(r, 100));
+    }
+
+    running++;
+    tasks.push(
+      (async () => {
+        try {
+          const result = await sendToChat(chat.chatId, message);
+          if (result.status === "sent") {
+            sent++;
+          } else {
+            failed++;
+          }
+          details.push({
+            chatId: chat.chatId,
+            status: result.status,
+            errorMessage: result.errorMessage,
+          });
+        } finally {
+          running--;
+        }
+      })()
+    );
+  }
+
+  await Promise.all(tasks);
+
+  return { sent, failed, details };
+}
+
+async function broadcastDrops(
+  projectName: string,
+  projectSlug: string,
+  drops: Array<{
+    questId: string;
+    questName: string;
+    questUrl: string;
+    reward: string | null;
+    droppedAt: Date;
+    previousDropAt: Date | null;
+    absentMs: number;
+    gapMs: number;
+    dropCount: number;
+    cadence?: string;
+    nextExpectedAt?: Date;
+  }>
+): Promise<BroadcastResult> {
+  const chats = await ownerService.listAll();
+  if (chats.length === 0) {
+    return { sent: 0, failed: 0, details: [] };
+  }
+
+  const message = formatDropMessage(projectName, projectSlug, drops);
+  const keyboard = createDropInlineKeyboard(drops);
   const details: Array<{ chatId: string; status: string; errorMessage?: string }> = [];
   let sent = 0;
   let failed = 0;
@@ -273,15 +443,31 @@ export const notificationService: NotificationService = {
     return broadcastNewQuests(projectName, projectSlug, quests);
   },
 
+  async broadcastDrops(projectName: string, projectSlug: string, drops: Array<{
+    questId: string;
+    questName: string;
+    questUrl: string;
+    reward: string | null;
+    droppedAt: Date;
+    previousDropAt: Date | null;
+    absentMs: number;
+    gapMs: number;
+    dropCount: number;
+    cadence?: string;
+    nextExpectedAt?: Date;
+  }>): Promise<BroadcastResult> {
+    return broadcastDrops(projectName, projectSlug, drops);
+  },
+
   async sendCycleSummaryNotification(chatId: string, message: string): Promise<void> {
     const cleanMessage = message
-      .replace(/&/g, "&")
-      .replace(/</g, "<")
-      .replace(/>/g, ">")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
       .replace(/<b>/g, "<b>")
-      .replace(/<\/b>/g, "<\/b>")
+      .replace(/<\/b>/g, "</b>")
       .replace(/<i>/g, "<i>")
-      .replace(/<\/i>/g, "<\/i>");
+      .replace(/<\/i>/g, "</i>");
 
     try {
       await telegraf.telegram.sendMessage(chatId, cleanMessage, {

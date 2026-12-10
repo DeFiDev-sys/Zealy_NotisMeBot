@@ -18,6 +18,11 @@ const envSchema = z.object({
   // New optimization settings
   SCRAPER_BLOCK_RESOURCES: z.string().default("true"),
   SCRAPER_MAX_SCROLL_MS: z.string().default("15000"),
+  // Redrop detection settings
+  NOTIFY_REDROPS: z.string().default("true"),
+  REDROP_MIN_ABSENCE_MINUTES: z.string().default("30"),
+  REDROP_DRY_RUN: z.string().default("false"),
+  NOTIFY_TIMEZONE: z.string().default("UTC"),
 });
 
 const parsed = envSchema.safeParse(process.env);
@@ -46,6 +51,11 @@ export const env = {
   // New optimization settings
   SCRAPER_BLOCK_RESOURCES: parsed.data.SCRAPER_BLOCK_RESOURCES === "true",
   SCRAPER_MAX_SCROLL_MS: parseInt(parsed.data.SCRAPER_MAX_SCROLL_MS, 10),
+  // Redrop detection settings
+  NOTIFY_REDROPS: parsed.data.NOTIFY_REDROPS === "true",
+  REDROP_MIN_ABSENCE_MINUTES: parseInt(parsed.data.REDROP_MIN_ABSENCE_MINUTES, 10),
+  REDROP_DRY_RUN: parsed.data.REDROP_DRY_RUN === "true",
+  NOTIFY_TIMEZONE: parsed.data.NOTIFY_TIMEZONE,
 };
 
 export function isOwner(chatId: string): boolean {

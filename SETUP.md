@@ -85,13 +85,19 @@ SCRAPER_TIMEOUT=30000
 SCRAPER_RETRIES=3
 
 # Optional - Scan every 5 minutes (default)
-DEFAULT_SCAN_INTERVAL=5
+DEFAULT_SCAN_INTERVAL_SECONDS=300
 
 # Optional - Alert if quest count drops below 25% of previous
 MIN_EXPECTED_QUEST_RATIO=0.25
 
 # Optional - Log level: debug, info, warn, error
 LOG_LEVEL=info
+
+# Optional - Redrop detection (quest re-appearance)
+NOTIFY_REDROPS=true
+REDROP_MIN_ABSENCE_MINUTES=30
+REDROP_DRY_RUN=false
+NOTIFY_TIMEZONE=UTC
 ```
 
 **Important**: `OWNER_TELEGRAM_CHAT_ID` makes this a private bot. Only that chat can use `/addproject`, `/scan`, `/pause`, `/resume`, `/remove`. Without it, anyone who finds your bot could control it.

@@ -33,6 +33,7 @@ export function registerCommands(bot: Telegraf<Context>) {
   bot.command("remove", handleRemove);
   bot.command("scheduler", handleScheduler);
   bot.command("interval", handleInterval);
+  bot.command("drops", handleDrops);
 
   bot.action(/confirm_delete:.*/, handleConfirmDelete);
   bot.action("cancel_delete", handleCancelDelete);
@@ -82,6 +83,7 @@ async function handleHelp(ctx: Context) {
       "<b>Status:</b>\n" +
       "/status - Show bot status\n" +
       "/scheduler - Show scheduler status & next scans\n" +
+      "/drops <slug> - List last 10 drops for project\n" +
       "/help - Show this help message",
     { parse_mode: "HTML" }
   );
@@ -576,4 +578,124 @@ function formatRelativeTime(date: Date): string {
   if (minutes < 60) return `${minutes}m ago`;
   if (hours < 24) return `${hours}h ago`;
   return `${days}d ago`;
+}
+
+async function handleDrops(ctx: Context) {
+  const chatId = String(ctx.chat?.id);
+
+  if (!isOwner(chatId)) {
+    await ctx.reply("⛔ Unauthorized.");
+    return;
+  }
+
+  const args = getCommandArgs(ctx);
+  const slug = args[0];
+
+  if (!slug) {
+    await ctx.reply("❌ Usage: /drops <slug>");
+    return;
+  }
+
+  const project = await projectService.findBySlug(slug);
+  if (!project) {
+    await ctx.reply(`❌ Project "${slug}" not found.`);
+    return;
+  }
+
+  // Get last 10 drops for this project
+  const drops = await prisma.questDrop.findMany({
+    where: { projectId: project.id },
+    orderBy: { droppedAt: "desc" },
+    take: 10,
+    include: {
+      quest: {
+        select: {
+          questId: true,
+          questName: true,
+          questUrl: true,
+          reward: true,
+          dropCount: true,
+        },
+      },
+    },
+  });
+
+  if (drops.length === 0) {
+    await ctx.reply(`📭 No drops recorded for ${project.projectName}.`);
+    return;
+  }
+
+  let message = `🔁 <b>Last ${drops.length} Drops for ${project.projectName}</b>\n\n`;
+
+  for (const drop of drops) {
+    const quest = drop.quest;
+    if (!quest) continue;
+
+    // Calculate gap display (gapMs is BigInt)
+    const gapMs = Number(drop.gapMs);
+    let gapDisplay: string;
+    if (gapMs >= 24 * 60 * 60 * 1000) {
+      const gapDays = Math.floor(gapMs / (24 * 60 * 60 * 1000));
+      const gapHours = Math.floor((gapMs % (24 * 60 * 60 * 1000)) / (60 * 60 * 1000));
+      gapDisplay = `${gapDays}d ${gapHours}h`;
+    } else {
+      const gapHours = Math.floor(gapMs / (60 * 60 * 1000));
+      const gapMinutes = Math.floor((gapMs % (60 * 60 * 1000)) / (60 * 1000));
+      gapDisplay = `${gapHours}h ${gapMinutes}m`;
+    }
+
+    // Format drop time
+    const tz = env.NOTIFY_TIMEZONE || "UTC";
+    const dropTimeTz = drop.droppedAt.toLocaleString("en-US", { timeZone: tz });
+
+    // Calculate cadence
+    let cadenceInfo = "";
+    if (quest.dropCount >= 2) {
+      const allDrops = await prisma.questDrop.findMany({
+        where: { questId: quest.questId },
+        orderBy: { droppedAt: "asc" },
+        take: 5,
+      });
+
+      if (allDrops.length >= 2) {
+        const gaps = allDrops.map((d, i) => {
+          if (i === 0) return Number(d.gapMs);
+          return Number(d.gapMs);
+        }).slice(1);
+
+        if (gaps.length >= 2) {
+          const sortedGaps = [...gaps].sort((a, b) => a - b);
+          const medianGap = sortedGaps[Math.floor(sortedGaps.length / 2)];
+
+          let cadence: string;
+          if (medianGap >= 18 * 60 * 60 * 1000 && medianGap <= 30 * 60 * 60 * 1000) {
+            cadence = "daily (18-30h)";
+          } else if (medianGap >= 5.5 * 24 * 60 * 60 * 1000 && medianGap <= 8.5 * 24 * 60 * 60 * 1000) {
+            cadence = "weekly (5.5-8.5d)";
+          } else if (medianGap >= 26 * 24 * 60 * 60 * 1000 && medianGap <= 35 * 24 * 60 * 60 * 1000) {
+            cadence = "monthly (26-35d)";
+          } else {
+            const hours = Math.floor(medianGap / 3600000);
+            if (hours >= 24) {
+              cadence = `~${Math.floor(hours / 24)}d`;
+            } else {
+              cadence = `~${hours}h`;
+            }
+          }
+
+          const nextExpected = new Date(drop.droppedAt.getTime() + medianGap);
+          const nextExpectedTz = nextExpected.toLocaleString("en-US", { timeZone: tz });
+          cadenceInfo = `\n📅 Cadence: ${cadence} — next ~${nextExpectedTz}`;
+        }
+      }
+    }
+
+    message += `📌 <b>${quest.questName}</b>\n`;
+    if (quest.reward) message += `💎 ${quest.reward}\n`;
+    message += `⏰ Dropped: ${dropTimeTz} (${tz})\n`;
+    message += `⏱ Gap: ${gapDisplay}\n`;
+    message += `🔢 Total drops: ${quest.dropCount}${cadenceInfo}\n\n`;
+  }
+
+  await ctx.reply(message, { parse_mode: "HTML" });
 }
