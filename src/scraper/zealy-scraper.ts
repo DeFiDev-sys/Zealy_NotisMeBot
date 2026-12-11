@@ -86,6 +86,7 @@ interface AnchorData {
   innerHTML: string;
   innerText: string;
   parentText?: string;
+  isLocked?: boolean;
 }
 
 export interface PageDiagnostics {
@@ -124,6 +125,7 @@ const EXTRACT_ANCHORS_SCRIPT = `
       innerHTML: anchor.innerHTML,
       innerText: anchor.innerText,
       parentText: parentText,
+      isLocked: false,
     };
   });
 })()
@@ -148,9 +150,53 @@ const EXTRACT_QUEST_CARDS_SCRIPT = `
         innerHTML: anchor.innerHTML,
         innerText: anchor.innerText || card.textContent || '',
         parentText: card.textContent || '',
+        isLocked: false,
       };
     })
     .filter(Boolean);
+})()
+`;
+
+const EXTRACT_LOCKED_QUESTS_SCRIPT = `
+(() => {
+  // Find locked quest cards - divs with aria-disabled="true" or data-disabled="true"
+  // that contain quest information but no clickable anchor
+  const cards = document.querySelectorAll(
+    'div[aria-disabled="true"], div[data-disabled="true"]'
+  );
+  return Array.from(cards)
+    .filter(card => {
+      // Must have an ID and some text content (quest name)
+      const hasId = card.id && card.id.length > 5;
+      const hasQuestName = card.textContent && card.textContent.trim().length > 0;
+      // Check if it's a quest card by looking for quest-related classes or structure
+      const isQuestCard = card.className.includes('quest') ||
+                          card.querySelector('[class*="quest"]') !== null ||
+                          card.querySelector('span[class*="quest-card-quest-name"]') !== null;
+      return hasId && hasQuestName && isQuestCard;
+    })
+    .map(card => {
+      // Try to find an anchor inside for the href (might be present but disabled)
+      const anchor = card.querySelector('a[href*="/questboard/"]');
+      // Try to extract quest ID from the card or any nested element
+      let questId = card.id;
+      if (!questId || questId.length <= 5) {
+        // Try to find in child elements
+        const childWithId = card.querySelector('[id]');
+        if (childWithId && childWithId.id.length > 5) {
+          questId = childWithId.id;
+        }
+      }
+      return {
+        id: questId,
+        href: anchor?.href || '',
+        innerHTML: card.innerHTML,
+        innerText: card.textContent || '',
+        parentText: card.textContent || '',
+        isLocked: true,
+      };
+    })
+    .filter(q => q.id && q.id.length > 5);
 })()
 `;
 
@@ -395,6 +441,30 @@ export class ZealyQuestScraper {
           }
         }
 
+        // Strategy 3: Locked quest extraction (aria-disabled="true" or data-disabled="true")
+        const strategy3Start = Date.now();
+        try {
+          const result = await page.evaluate(EXTRACT_LOCKED_QUESTS_SCRIPT);
+          const lockedQuests = (result as AnchorData[]) ?? [];
+          logger.debug({ strategy: "locked-quests", count: lockedQuests.length, duration: Date.now() - strategy3Start }, "Locked quest extraction completed");
+          // Merge locked quests with anchor data, avoiding duplicates by ID
+          const existingIds = new Set(anchorData.map(a => a.id));
+          for (const locked of lockedQuests) {
+            if (!existingIds.has(locked.id)) {
+              anchorData.push(locked);
+            } else {
+              // If already exists, update the locked status if the existing one wasn't locked
+              const existing = anchorData.find(a => a.id === locked.id);
+              if (existing && !existing.isLocked && locked.isLocked) {
+                existing.isLocked = true;
+              }
+            }
+          }
+        } catch (evalError) {
+          const msg = evalError instanceof Error ? evalError.message : String(evalError);
+          logger.warn({ error: msg, projectSlug }, "Strategy 3 failed: locked quest extraction");
+        }
+
         logger.info({ count: anchorData.length, projectSlug }, "Found quest anchors after all strategies");
 
         if (anchorData.length === 0) {
@@ -613,20 +683,44 @@ export class ZealyQuestScraper {
     projectSlug: string,
     projectName: string
   ): NormalizedQuest | null {
-    const mockAnchor = this.createMockAnchor(data);
+    // For locked quests, the ID is in the data.id field (not from anchor)
+    // For unlocked quests, use the existing anchor-based extraction
+    let questId: string | null = null;
+    let questUrl: string;
 
-    if (!isQuestAnchor(mockAnchor)) {
-      return null;
+    if (data.isLocked) {
+      // Locked quest: ID is in the element's id attribute
+      questId = data.id;
+      // Construct the quest URL from the project slug and quest ID
+      // Format: https://zealy.io/cw/{projectSlug}/questboard/{sprintId}/{questId}
+      // We don't have sprintId, so use a placeholder or try to extract from href if available
+      if (data.href && data.href.includes("/questboard/")) {
+        questUrl = new URL(data.href, "https://zealy.io").href;
+      } else {
+        // Fallback: construct URL pattern
+        questUrl = `https://zealy.io/cw/${projectSlug}/questboard/${questId}`;
+      }
+    } else {
+      // Unlocked quest: use anchor-based extraction
+      const mockAnchor = this.createMockAnchor(data);
+
+      if (!isQuestAnchor(mockAnchor)) {
+        return null;
+      }
+
+      questId = extractQuestIdFromAnchor(mockAnchor) || this.extractQuestIdFromHref(data.href);
+      if (!questId) {
+        return null;
+      }
+      questUrl = new URL(data.href, "https://zealy.io").href;
     }
 
-    const questId = extractQuestIdFromAnchor(mockAnchor) || this.extractQuestIdFromHref(data.href);
     if (!questId) {
       return null;
     }
 
     const questName = this.extractQuestNameFromHtml(data.innerHTML, data.innerText);
     const reward = this.extractRewardFromText(data.innerText, data.parentText || "");
-    const questUrl = new URL(data.href, "https://zealy.io").href;
 
     return {
       questId,
