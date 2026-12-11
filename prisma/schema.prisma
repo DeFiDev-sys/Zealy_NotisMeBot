@@ -18,55 +18,58 @@ model TelegramOwner {
 }
 
 model Project {
-  id                    String   @id @default(cuid())
-  url                   String   @unique
-  projectSlug           String   @unique
+  id                    String       @id @default(cuid())
+  url                   String       @unique
+  projectSlug           String       @unique
   projectName           String
-  isActive              Boolean  @default(true)
-  scanIntervalMinutes   Int      @default(5)
-  scanIntervalSeconds   Int      @default(300)
-  notifyOnInitialScan   Boolean  @default(false)
+  isActive              Boolean      @default(true)
+  scanIntervalMinutes   Int          @default(5)
+  scanIntervalSeconds   Int          @default(300)
+  notifyOnInitialScan   Boolean      @default(false)
   lastCheckedAt         DateTime?
   lastScanStartedAt     DateTime?
   effectiveIntervalSec  Int?
-  consecutiveCleanScans Int      @default(0)
-  createdAt             DateTime @default(now())
-  updatedAt             DateTime @updatedAt
+  consecutiveCleanScans Int          @default(0)
+  createdAt             DateTime     @default(now())
+  updatedAt             DateTime     @updatedAt
 
-  quests      Quest[]
-  scan        Scan?
-  notifications NotificationLog[]
+  quests         Quest[]
+  scan           Scan?
+  scanQuests     ScanQuest[]
+  notifications  NotificationLog[]
 }
 
 model Quest {
-  id             String   @id @default(cuid())
-  questId        String   @unique
+  id             String       @id @default(cuid())
+  questId        String       @unique
   projectId      String
   questName      String
   questUrl       String
   reward         String?
-  firstDetectedAt DateTime @default(now())
-  lastSeenAt     DateTime @default(now())
-  notificationSent Boolean  @default(false)
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
+  firstDetectedAt DateTime    @default(now())
+  lastSeenAt     DateTime     @default(now())
+  notificationSent Boolean     @default(false)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
 
-  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  project     Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  scanQuests  ScanQuest[]
 
   @@index([projectId])
   @@index([questId])
 }
 
 model Scan {
-  id              String   @id @default(cuid())
-  projectId       String   @unique
-  startedAt       DateTime @default(now())
+  id              String       @id @default(cuid())
+  projectId       String       @unique
+  startedAt       DateTime     @default(now())
   completedAt     DateTime?
-  status          String   @default("PENDING")
-  questsFound     Int      @default(0)
-  newQuestsFound  Int      @default(0)
+  status          String       @default("PENDING")
+  questsFound     Int          @default(0)
+  newQuestsFound  Int          @default(0)
   errorMessage    String?
-  project         Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  project         Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  scanQuests      ScanQuest[]
 
   @@index([startedAt])
 }
@@ -77,6 +80,10 @@ model ScanQuest {
   questId   String
   projectId String
   seenAt    DateTime @default(now())
+
+  scan      Scan     @relation(fields: [scanId], references: [id], onDelete: Cascade)
+  project   Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  quest     Quest    @relation(fields: [questId], references: [questId], onDelete: Cascade)
 
   @@unique([scanId, questId])
   @@index([projectId, questId])
