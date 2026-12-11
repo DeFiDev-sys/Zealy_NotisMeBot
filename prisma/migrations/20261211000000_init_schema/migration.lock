@@ -1,0 +1,4 @@
+# This file is used to track the state of the migration.
+# Do not modify it manually.
+provider = "postgresql"
+checksum = "d41d8cd98f00b204e9800998ecf8427e"

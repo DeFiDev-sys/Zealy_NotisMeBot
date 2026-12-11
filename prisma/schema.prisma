@@ -69,6 +69,22 @@ model Scan {
   @@index([startedAt])
 }
 
+model ScanQuest {
+  id        String   @id @default(cuid())
+  scanId    String
+  questId   String
+  projectId String
+  seenAt    DateTime @default(now())
+
+  scan      Scan     @relation(fields: [scanId], references: [id], onDelete: Cascade)
+  project   Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  quest     Quest    @relation(fields: [questId], references: [questId], onDelete: Cascade)
+
+  @@unique([scanId, questId])
+  @@index([projectId, questId])
+  @@index([questId])
+}
+
 model NotificationLog {
   id           String    @id @default(cuid())
   projectId    String

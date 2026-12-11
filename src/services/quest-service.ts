@@ -5,7 +5,7 @@ import { createLogger } from "../utils/logger";
 const logger = createLogger("quest-service");
 
 export interface QuestService {
-  findByQuestId(questId: string): Promise<{ id: string; notificationSent: boolean } | null>;
+  findByQuestId(questId: string): Promise<{ id: string; notificationSent: boolean; lastSeenAt: Date } | null>;
   findByProjectId(projectId: string): Promise<NormalizedQuest[]>;
   createMany(quests: NormalizedQuest[], projectId: string): Promise<NormalizedQuest[]>;
   updateLastSeen(questId: string): Promise<void>;
@@ -17,7 +17,7 @@ export const questService: QuestService = {
   async findByQuestId(questId: string) {
     const quest = await prisma.quest.findUnique({
       where: { questId },
-      select: { id: true, notificationSent: true },
+      select: { id: true, notificationSent: true, lastSeenAt: true },
     });
     return quest;
   },

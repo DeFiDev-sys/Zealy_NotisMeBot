@@ -31,6 +31,7 @@ interface ScanResultSummary {
   scanned: boolean;
   questsFound: number;
   newQuests: number;
+  reappearedQuests: number;
   error?: string;
 }
 
@@ -60,7 +61,7 @@ async function processProject(project: {
 }): Promise<ScanResultSummary> {
   if (scanService.isScanning(project.id)) {
     logger.debug({ projectId: project.id }, "Scan already in progress, skipping");
-    return { projectId: project.id, projectName: project.projectName, projectSlug: project.projectSlug, scanned: false, questsFound: 0, newQuests: 0, error: "Already scanning" };
+    return { projectId: project.id, projectName: project.projectName, projectSlug: project.projectSlug, scanned: false, questsFound: 0, newQuests: 0, reappearedQuests: 0, error: "Already scanning" };
   }
 
   try {
@@ -118,7 +119,39 @@ async function processProject(project: {
       logger.debug({ projectId: project.id }, "No recent new quests to notify (all discovered within 200ms)");
     }
 
-    return { projectId: project.id, projectName: project.projectName, projectSlug: project.projectSlug, scanned: true, questsFound: result.questsFound, newQuests: result.newQuestsFound };
+    // Handle reappeared quests notification
+    if (result.reappearedQuests && result.reappearedQuests.length > 0) {
+      const owner = await prisma.telegramOwner.findFirst();
+      if (owner) {
+        if (shouldNotify) {
+          await notificationService.sendReappearedQuestsNotification(
+            owner.chatId,
+            project.projectName,
+            project.projectSlug,
+            result.reappearedQuests
+          );
+
+          for (const quest of result.reappearedQuests) {
+            await questService.markNotificationSent(quest.questId);
+          }
+
+          await notificationService.logNotification(
+            project.id,
+            `Reappeared quests: ${result.reappearedQuests.map((q) => q.questName).join(", ")}`,
+            "SENT"
+          );
+        } else {
+          for (const quest of result.reappearedQuests) {
+            await questService.markNotificationSent(quest.questId);
+          }
+          logger.info({ projectId: project.id, projectName: project.projectName }, "Reappeared quests found but notifications skipped (notifyOnInitialScan=false)");
+        }
+      } else {
+        logger.warn({ projectId: project.id }, "No Telegram owner found; reappeared quests saved but not notified");
+      }
+    }
+
+    return { projectId: project.id, projectName: project.projectName, projectSlug: project.projectSlug, scanned: true, questsFound: result.questsFound, newQuests: result.newQuestsFound, reappearedQuests: result.reappearedQuestsFound ?? 0 };
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : "Unknown error";
     logger.error({ error: errorMessage, projectId: project.id }, "Failed to process project");
@@ -133,7 +166,7 @@ async function processProject(project: {
       );
     }
 
-    return { projectId: project.id, projectName: project.projectName, projectSlug: project.projectSlug, scanned: true, questsFound: 0, newQuests: 0, error: errorMessage };
+    return { projectId: project.id, projectName: project.projectName, projectSlug: project.projectSlug, scanned: true, questsFound: 0, newQuests: 0, reappearedQuests: 0, error: errorMessage };
   }
 }
 
@@ -148,9 +181,10 @@ async function sendCycleSummary(results: ScanResultSummary[]) {
   }
 
   const totalNew = scannedProjects.reduce((sum, r) => sum + r.newQuests, 0);
+  const totalReappeared = scannedProjects.reduce((sum, r) => sum + r.reappearedQuests, 0);
   const hasErrors = scannedProjects.some(r => r.error);
 
-  if (totalNew === 0 && !hasErrors) {
+  if (totalNew === 0 && totalReappeared === 0 && !hasErrors) {
     return;
   }
 
@@ -163,12 +197,13 @@ async function sendCycleSummary(results: ScanResultSummary[]) {
     `Projects Scanned: ${scannedProjects.length}`,
     `Total Quests Found: ${totalQuests}`,
     `Total New Quests: ${totalNew}`,
+    `Total Reappeared Quests: ${totalReappeared}`,
     ``,
   ];
 
   for (const r of scannedProjects) {
-    const status = r.error ? "❌" : (r.newQuests > 0 ? "🔔" : "✅");
-    lines.push(`${status} ${r.projectName}: ${r.questsFound} quests, ${r.newQuests} new${r.error ? ` (${r.error})` : ""}`);
+    const status = r.error ? "❌" : (r.newQuests > 0 || r.reappearedQuests > 0 ? "🔔" : "✅");
+    lines.push(`${status} ${r.projectName}: ${r.questsFound} quests, ${r.newQuests} new, ${r.reappearedQuests} reappeared${r.error ? ` (${r.error})` : ""}`);
   }
 
   if (hasErrors) {
@@ -215,6 +250,7 @@ async function runScheduledScans() {
         scanned: false,
         questsFound: 0,
         newQuests: 0,
+        reappearedQuests: 0,
         error: "Not due"
       });
     }
@@ -226,6 +262,7 @@ async function runScheduledScans() {
         scanned: false,
         questsFound: 0,
         newQuests: 0,
+        reappearedQuests: 0,
         error: "Paused"
       });
     }
@@ -265,6 +302,7 @@ async function runScheduledScans() {
           scanned: true,
           questsFound: 0,
           newQuests: 0,
+          reappearedQuests: 0,
           error: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason)
         });
       }
