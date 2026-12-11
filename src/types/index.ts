@@ -19,6 +19,8 @@ export interface ScanResult {
   newQuests: NormalizedQuest[];
   questsFound: number;
   newQuestsFound: number;
+  reappearedQuests: NormalizedQuest[];
+  reappearedQuestsFound: number;
   status: "completed" | "suspicious" | "failed";
   errorMessage?: string;
 }

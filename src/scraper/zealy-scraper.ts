@@ -480,6 +480,8 @@ export class ZealyQuestScraper {
       newQuests: [],
       questsFound: 0,
       newQuestsFound: 0,
+      reappearedQuests: [],
+      reappearedQuestsFound: 0,
       status: "failed",
       errorMessage,
     };
@@ -763,6 +765,8 @@ export class ZealyQuestScraper {
         newQuests: [],
         questsFound: 0,
         newQuestsFound: 0,
+        reappearedQuests: [],
+        reappearedQuestsFound: 0,
         status: "suspicious",
         errorMessage: "Zero quests found - possible scraping issue or bot detection",
       };
@@ -777,6 +781,8 @@ export class ZealyQuestScraper {
         newQuests: [],
         questsFound: quests.length,
         newQuestsFound: 0,
+        reappearedQuests: [],
+        reappearedQuestsFound: 0,
         status: "suspicious",
         errorMessage: `Quest count dropped significantly: ${previousQuestCount} -> ${quests.length}`,
       };
@@ -787,6 +793,8 @@ export class ZealyQuestScraper {
       newQuests: [],
       questsFound: quests.length,
       newQuestsFound: 0,
+      reappearedQuests: [],
+      reappearedQuestsFound: 0,
       status: "completed",
     };
   }

@@ -22,6 +22,12 @@ export interface NotificationService {
     projectSlug: string,
     quests: NormalizedQuest[]
   ): Promise<void>;
+  sendReappearedQuestsNotification(
+    chatId: string,
+    projectName: string,
+    projectSlug: string,
+    quests: NormalizedQuest[]
+  ): Promise<void>;
   sendAdminMessage(text: string): Promise<void>;
   broadcastNewQuests(projectName: string, projectSlug: string, quests: NormalizedQuest[]): Promise<BroadcastResult>;
   sendCycleSummaryNotification(chatId: string, message: string): Promise<void>;
@@ -60,6 +66,28 @@ function formatQuestMessage(projectName: string, quests: NormalizedQuest[]): str
   }
 
   lines.push("", `🎯 <b>${quests.length} New Task${quests.length > 1 ? "s" : ""} Available</b>`);
+
+  return lines.join("\n");
+}
+
+function formatReappearedQuestMessage(projectName: string, quests: NormalizedQuest[]): string {
+  const lines = [
+    "🔄 <b>QUESTS REAPPEARED</b>",
+    "",
+    `🏗 <b>Project:</b> ${escapeDynamicText(projectName)}`,
+    "━━━━━━━━━━━━━━━━━━━━━━━━━",
+  ];
+
+  for (const quest of quests) {
+    lines.push(`📌 ${escapeDynamicText(quest.questName)}`);
+    if (quest.reward) {
+      lines.push(`💎 Reward: ${escapeDynamicText(quest.reward)}`);
+    }
+    lines.push(`🔗 <a href="${escapeDynamicText(quest.questUrl)}">Open Quest</a>`);
+    lines.push("━━━━━━━━━━━━━━━━━━━━━━━━━━");
+  }
+
+  lines.push("", `🔄 <b>${quests.length} Quest${quests.length > 1 ? "s" : ""} Reappeared After Being Missing</b>`);
 
   return lines.join("\n");
 }
@@ -261,6 +289,29 @@ export const notificationService: NotificationService = {
       logger.info({ chatId, projectName, questCount: quests.length }, "Notification sent");
     } catch (error) {
       logger.error({ error, chatId, projectName }, "Failed to send notification");
+      throw error;
+    }
+  },
+
+  async sendReappearedQuestsNotification(
+    chatId: string,
+    projectName: string,
+    projectSlug: string,
+    quests: NormalizedQuest[]
+  ): Promise<void> {
+    try {
+      const message = formatReappearedQuestMessage(projectName, quests);
+      const keyboard = createInlineKeyboard(quests);
+
+      await telegraf.telegram.sendMessage(chatId, message, {
+        parse_mode: "HTML",
+        reply_markup: keyboard,
+        link_preview_options: { is_disabled: true },
+      });
+
+      logger.info({ chatId, projectName, questCount: quests.length }, "Reappeared quests notification sent");
+    } catch (error) {
+      logger.error({ error, chatId, projectName }, "Failed to send reappeared quests notification");
       throw error;
     }
   },

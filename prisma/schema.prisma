@@ -71,6 +71,18 @@ model Scan {
   @@index([startedAt])
 }
 
+model ScanQuest {
+  id        String   @id @default(cuid())
+  scanId    String
+  questId   String
+  projectId String
+  seenAt    DateTime @default(now())
+
+  @@unique([scanId, questId])
+  @@index([projectId, questId])
+  @@index([questId])
+}
+
 model NotificationLog {
   id          String   @id @default(cuid())
   projectId   String

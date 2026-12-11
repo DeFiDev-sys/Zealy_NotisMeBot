@@ -8,7 +8,6 @@ import { createLogger } from "../utils/logger";
 import { env } from "../config/env";
 
 const logger = createLogger("scan-service");
-
 const scanLocks = new Map<string, boolean>();
 
 export interface ScanService {
@@ -17,15 +16,102 @@ export interface ScanService {
   hasInFlightScans(): boolean;
 }
 
-async function processQuests(quests: ScanResult["quests"], projectId: string) {
+interface ProcessedQuestsResult {
+  newQuests: ScanResult["quests"];
+  reappearedQuests: ScanResult["quests"];
+}
+
+async function getPreviousScanQuestIds(projectId: string): Promise<Set<string>> {
+  const previousScan = await prisma.scan.findFirst({
+    where: { projectId, status: "COMPLETED" },
+    orderBy: { completedAt: "desc" },
+    select: { id: true },
+  });
+
+  if (!previousScan) {
+    return new Set();
+  }
+
+  const scanQuests = await prisma.scanQuest.findMany({
+    where: { scanId: previousScan.id },
+    select: { questId: true },
+  });
+
+  return new Set(scanQuests.map((sq) => sq.questId));
+}
+
+async function saveScanQuestIds(scanId: string, projectId: string, questIds: string[]): Promise<void> {
+  if (questIds.length === 0) return;
+
+  await prisma.scanQuest.createMany({
+    data: questIds.map((questId) => ({
+      scanId,
+      questId,
+      projectId,
+    })),
+    skipDuplicates: true,
+  });
+}
+
+async function processQuests(
+  quests: ScanResult["quests"],
+  projectId: string,
+  scanId: string
+): Promise<ProcessedQuestsResult> {
   const newQuests: ScanResult["quests"] = [];
+  const reappearedQuests: ScanResult["quests"] = [];
+
+  // Get quest IDs from the previous completed scan
+  const previousScanQuestIds = await getPreviousScanQuestIds(projectId);
+
+  // Get project to know the scan interval
+  const project = await projectService.findById(projectId);
+  const scanIntervalSec = project?.scanIntervalSeconds ?? 300;
+  // Allow 2x scan interval as buffer before considering a quest truly "missing"
+  const missingThresholdMs = scanIntervalSec * 2 * 1000;
+
+  // Current scan quest IDs
+  const currentScanQuestIds = new Set(quests.map((q) => q.questId));
 
   for (const quest of quests) {
     const existing = await questService.findByQuestId(quest.questId);
 
     if (existing) {
+      // Check if this is a reappearance: quest was in previous scan but not in the one before that
+      // (i.e., it disappeared between scans and now came back)
+      const wasInPreviousScan = previousScanQuestIds.has(quest.questId);
+
+      if (!wasInPreviousScan) {
+        // Quest is in current scan but was NOT in previous scan
+        // Verify it was genuinely missing by checking lastSeenAt
+        const timeSinceLastSeen = Date.now() - new Date(existing.lastSeenAt).getTime();
+
+        if (timeSinceLastSeen > missingThresholdMs) {
+          // Quest was genuinely missing for more than 2 scan intervals = real reappearance
+          reappearedQuests.push(quest);
+          logger.info({
+            questId: quest.questId,
+            questName: quest.questName,
+            timeSinceLastSeen: Math.round(timeSinceLastSeen / 1000),
+            threshold: Math.round(missingThresholdMs / 1000)
+          }, "Quest reappeared after being genuinely missing");
+        } else {
+          // Quest was seen recently (within 2 scan intervals) = scraping hiccup, not a real reappearance
+          logger.debug({
+            questId: quest.questId,
+            questName: quest.questName,
+            timeSinceLastSeen: Math.round(timeSinceLastSeen / 1000),
+            threshold: Math.round(missingThresholdMs / 1000)
+          }, "Quest not in previous scan but lastSeenAt is recent - likely scraping hiccup, not reappearance");
+        }
+      } else {
+        logger.debug({ questId: quest.questId }, "Quest was in previous scan, continuing");
+      }
+
+      // Update last seen
       await questService.updateLastSeen(quest.questId);
     } else {
+      // Quest not found in DB - brand new quest
       const created = await questService.createMany([quest], projectId);
       if (created.length > 0) {
         newQuests.push(...created);
@@ -33,14 +119,12 @@ async function processQuests(quests: ScanResult["quests"], projectId: string) {
     }
   }
 
-  return newQuests;
+  // Save current scan quest IDs for next scan's comparison
+  await saveScanQuestIds(scanId, projectId, Array.from(currentScanQuestIds));
+
+  return { newQuests, reappearedQuests };
 }
 
-/**
- * Adjust project interval based on scan result (politeness/safety).
- * - On suspicious/failed/non-200: double interval up to 10 min, alert once
- * - On clean: increment counter, halve back toward configured after 3 clean scans
- */
 async function adjustProjectInterval(projectId: string, result: ScanResult, project: any) {
   const maxIntervalSec = 10 * 60; // 10 minutes
   const configuredInterval = project.scanIntervalSeconds || 300;
@@ -181,22 +265,28 @@ export const scanService: ScanService = {
       // Note: scraper.close() only closes the context, not the shared browser
       await scraper.close();
 
-      let newQuests: typeof result.quests = [];
+      let newQuests: ScanResult["quests"] = [];
+      let reappearedQuests: ScanResult["quests"] = [];
       let newQuestsFound = 0;
+      let reappearedQuestsFound = 0;
 
       if (result.status === "completed") {
         const dbDiffStart = Date.now();
-        const newQuestObjects = await processQuests(result.quests, projectId);
+        const processed = await processQuests(result.quests, projectId, scanRecord.id);
         const dbDiffDuration = Date.now() - dbDiffStart;
         logger.debug({ projectId, dbDiffDuration }, "DB diff completed");
-        newQuests = newQuestObjects;
-        newQuestsFound = newQuestObjects.length;
+        newQuests = processed.newQuests;
+        reappearedQuests = processed.reappearedQuests;
+        newQuestsFound = processed.newQuests.length;
+        reappearedQuestsFound = processed.reappearedQuests.length;
       }
 
       const finalResult: ScanResult = {
         ...result,
         newQuests,
         newQuestsFound,
+        reappearedQuests,
+        reappearedQuestsFound,
       };
 
       // Map scraper status to DB scan status exhaustively
@@ -234,7 +324,7 @@ export const scanService: ScanService = {
       await projectService.updateLastChecked(projectId);
 
       logger.info(
-        { projectId, questsFound: result.questsFound, newQuestsFound, totalDuration: Date.now() - scanStart },
+        { projectId, questsFound: result.questsFound, newQuestsFound, reappearedQuestsFound, totalDuration: Date.now() - scanStart },
         "Scan completed"
       );
 
@@ -255,6 +345,8 @@ export const scanService: ScanService = {
         newQuests: [],
         questsFound: 0,
         newQuestsFound: 0,
+        reappearedQuests: [],
+        reappearedQuestsFound: 0,
         status: "failed",
         errorMessage,
       };
